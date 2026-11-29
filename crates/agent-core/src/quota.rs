@@ -377,14 +377,48 @@ fn normalize(account: &Value, limits: &Value) -> Result<Quota> {
     })
 }
 
-pub fn discover_antigravity_statusline_path(data_dir: &Path, home: &Path) -> Option<PathBuf> {
-    if let Some(explicit) = std::env::var_os("AGENT_USE_ANTIGRAVITY_STATUSLINE_PATH") {
-        if !explicit.is_empty() {
-            let p = PathBuf::from(explicit);
-            if p.is_file() {
-                return Some(p);
-            }
+pub fn resolve_path_from_cwd(raw: &Path, cwd: &Path) -> PathBuf {
+    let joined = cwd.join(raw);
+    // Resolve existing symlinks before interpreting `..`. The bridge can create
+    // the remaining directories when it publishes the first snapshot.
+    for ancestor in joined.ancestors() {
+        if let Ok(mut resolved) = ancestor.canonicalize() {
+            let suffix = joined.strip_prefix(ancestor).expect("ancestor is a prefix");
+            resolved.extend(suffix.components());
+            return resolved;
         }
+    }
+    joined
+}
+
+pub fn preferred_antigravity_statusline_path_with_explicit(
+    explicit: Option<&Path>,
+    data_dir: &Path,
+    cwd: &Path,
+) -> PathBuf {
+    if let Some(p) = explicit {
+        return resolve_path_from_cwd(p, cwd);
+    }
+    resolve_path_from_cwd(&data_dir.join("antigravity_statusline.json"), cwd)
+}
+
+pub fn preferred_antigravity_statusline_path(data_dir: &Path) -> PathBuf {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    let explicit = std::env::var_os("AGENT_USE_ANTIGRAVITY_STATUSLINE_PATH")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    preferred_antigravity_statusline_path_with_explicit(explicit.as_deref(), data_dir, &cwd)
+}
+
+/// When `explicit` is `Some`, it is the exclusive statusLine source: if that file is absent,
+/// this returns `None` instead of falling back to default discovery locations.
+pub fn discover_antigravity_statusline_path_with_explicit(
+    explicit: Option<&Path>,
+    data_dir: &Path,
+    home: &Path,
+) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        return p.is_file().then(|| p.to_path_buf());
     }
     [
         data_dir.join("antigravity_statusline.json"),
@@ -393,6 +427,15 @@ pub fn discover_antigravity_statusline_path(data_dir: &Path, home: &Path) -> Opt
     ]
     .into_iter()
     .find(|p| p.is_file())
+}
+
+pub fn discover_antigravity_statusline_path(data_dir: &Path, home: &Path) -> Option<PathBuf> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    let explicit = std::env::var_os("AGENT_USE_ANTIGRAVITY_STATUSLINE_PATH")
+        .filter(|v| !v.is_empty())
+        .map(|v| resolve_path_from_cwd(Path::new(&v), &cwd));
+    let resolved_data_dir = resolve_path_from_cwd(data_dir, &cwd);
+    discover_antigravity_statusline_path_with_explicit(explicit.as_deref(), &resolved_data_dir, home)
 }
 
 fn parse_timestamp_sec(val: Option<&Value>) -> Option<i64> {
@@ -462,10 +505,24 @@ pub fn parse_antigravity_statusline_value(val: &Value, fallback_captured_at: i64
         .or_else(|| parse_timestamp_sec(obj.get("updated_at")))
         .unwrap_or(fallback_captured_at);
 
-    let raw_email = obj.get("email").and_then(|v| v.as_str());
+    let raw_email = obj
+        .get("email")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let raw_identity = raw_email
-        .or_else(|| obj.get("account_id").and_then(|v| v.as_str()))
-        .or_else(|| obj.get("user_id").and_then(|v| v.as_str()));
+        .or_else(|| {
+            obj.get("account_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            obj.get("user_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
     let account_id = raw_identity.and_then(|id| stable_account_id("antigravity", id));
     let account = raw_email
         .map(mask_email)
@@ -524,12 +581,15 @@ pub fn parse_antigravity_statusline_value(val: &Value, fallback_captured_at: i64
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
 
-            let reset = parse_timestamp_sec(eobj.get("reset_time")).or_else(|| {
-                eobj.get("reset_in_seconds")
-                    .and_then(|v| v.as_i64())
-                    .filter(|&secs| secs >= 0)
-                    .map(|secs| checked_at.saturating_add(secs))
-            });
+            // Idle pools can report the Unix epoch and a zero countdown as placeholders.
+            let reset = parse_timestamp_sec(eobj.get("reset_time"))
+                .filter(|&ts| ts > 0)
+                .or_else(|| {
+                    eobj.get("reset_in_seconds")
+                        .and_then(|v| v.as_i64())
+                        .filter(|&secs| secs > 0)
+                        .map(|secs| checked_at.saturating_add(secs))
+                });
 
             if remaining_percent.is_none()
                 && remaining_amount.is_none()
@@ -615,15 +675,15 @@ pub fn parse_antigravity_statusline_value(val: &Value, fallback_captured_at: i64
 }
 
 pub fn read_antigravity_statusline(path: &Path) -> Result<Quota> {
-    let raw = std::fs::read_to_string(path)
+    let file = std::fs::File::open(path)
         .with_context(|| format!("无法读取 Antigravity statusLine 快照 {}", path.display()))?;
-    let fallback_ts = std::fs::metadata(path)
+    let fallback_ts = file.metadata()
         .ok()
         .and_then(|m| m.modified().ok())
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_secs() as i64)
         .unwrap_or_else(|| chrono::Utc::now().timestamp());
-    let val: Value = serde_json::from_str(&raw)
+    let val: Value = serde_json::from_reader(std::io::BufReader::new(file))
         .with_context(|| format!("解析 Antigravity statusLine JSON 失败: {}", path.display()))?;
     parse_antigravity_statusline_value(&val, fallback_ts)
 }
@@ -640,26 +700,38 @@ fn posix_shell_quote(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "'\\''"))
 }
 
-pub fn build_antigravity_bridge_info(script_path: &Path, snapshot_path: &Path) -> Result<BridgeInfo> {
-    let script_str = script_path.to_string_lossy().into_owned();
-    let snapshot_str = snapshot_path.to_string_lossy().into_owned();
-    let quoted_script = posix_shell_quote(&script_str);
+pub fn build_antigravity_bridge_info_from_cwd(
+    script_path: &Path,
+    snapshot_path: &Path,
+    cwd: &Path,
+) -> Result<BridgeInfo> {
+    let abs_script = resolve_path_from_cwd(script_path, cwd);
+    let abs_snapshot = resolve_path_from_cwd(snapshot_path, cwd);
+    let script_str = abs_script.to_string_lossy().into_owned();
+    let snapshot_str = abs_snapshot.to_string_lossy().into_owned();
+    let base_command = format!(
+        "{} --target {}",
+        posix_shell_quote(&script_str),
+        posix_shell_quote(&snapshot_str),
+    );
     let settings_obj = serde_json::json!({
         "statusLine": {
             "type": "command",
-            "command": quoted_script,
+            "command": base_command,
             "stack_with_default": true
         }
     });
     let settings_snippet = serde_json::to_string_pretty(&settings_obj)?;
-    let wrap_command = format!(
-        "{} ~/.gemini/antigravity-cli/statusline.sh",
-        posix_shell_quote(&script_str)
-    );
+    let wrap_command = format!("{base_command} ~/.gemini/antigravity-cli/statusline.sh");
     Ok(BridgeInfo {
         script_path: script_str,
         snapshot_path: snapshot_str,
         settings_snippet,
         wrap_command,
     })
+}
+
+pub fn build_antigravity_bridge_info(script_path: &Path, snapshot_path: &Path) -> Result<BridgeInfo> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    build_antigravity_bridge_info_from_cwd(script_path, snapshot_path, &cwd)
 }

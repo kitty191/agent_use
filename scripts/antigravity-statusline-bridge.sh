@@ -21,8 +21,23 @@
 
 set -u
 
+CLI_TARGET=""
+if [ "$#" -ge 2 ] && [ "$1" = "--target" ]; then
+  CLI_TARGET="$2"
+  shift 2
+elif [ "$#" -ge 1 ]; then
+  case "$1" in
+    --target=*)
+      CLI_TARGET="${1#--target=}"
+      shift 1
+      ;;
+  esac
+fi
+
 DEFAULT_DIR="$HOME/Library/Application Support/dev.agentuse.desktop"
-if [ -n "${AGENT_USE_ANTIGRAVITY_STATUSLINE_PATH:-}" ]; then
+if [ -n "$CLI_TARGET" ]; then
+  TARGET="$CLI_TARGET"
+elif [ -n "${AGENT_USE_ANTIGRAVITY_STATUSLINE_PATH:-}" ]; then
   TARGET="$AGENT_USE_ANTIGRAVITY_STATUSLINE_PATH"
 elif [ -n "${AGENT_USE_DATA_DIR:-}" ]; then
   TARGET="${AGENT_USE_DATA_DIR%/}/antigravity_statusline.json"
@@ -56,7 +71,7 @@ fi
 cat > "$TMP_IN" 2>/dev/null || true
 
 # Best-effort atomic snapshot write; failures never block or alter the upstream status line.
-if [ -s "$TMP_IN" ]; then
+if [ -s "$TMP_IN" ] && [ ! -d "$TARGET" ]; then
   TARGET_DIR="$(dirname "$TARGET")"
   if mkdir -p "$TARGET_DIR" 2>/dev/null; then
     if TMP_OUT="$(mktemp "$TARGET_DIR/.antigravity_statusline.XXXXXX" 2>/dev/null)"; then

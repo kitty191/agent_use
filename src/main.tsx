@@ -373,7 +373,7 @@ function PlatformCard({
         id: agent.id,
       });
       if (alive.current) {
-        if (res.quota != null) setQuota(res.quota);
+        setQuota(res.quota);
         setFresh(res.fresh);
         setQuotaNote(res.message ?? "");
       }
@@ -410,7 +410,7 @@ function PlatformCard({
         const cached = await invoke<Quota | null>("last_provider_quota", {
           id: agent.id,
         });
-        if (alive.current && cached) {
+        if (alive.current) {
           setQuota(cached);
           setFresh(false);
         }
@@ -855,7 +855,7 @@ function PlatformCard({
                     "当前仅检测到 Antigravity 桌面版，模型限额请在 Antigravity 设置 → Models 查看；若使用 Antigravity CLI，可展开下方桥接配置接入 statusLine 快照。本地累计 Token 不用于推算官方剩余额度。"
                   : quotaBusy
                     ? "正在通过本机 Codex 查询额度…"
-                    : "暂无已确认的额度数据"}
+                    : quotaNote || "暂无已确认的额度数据"}
               </p>
               {agent.id === "antigravity" && bridgeInfo && (
                 <details className="bridge-details">
@@ -890,6 +890,8 @@ function PlatformCard({
                     </div>
                     <pre className="bridge-code">{bridgeInfo.settings_snippet}</pre>
                     <p className="bridge-hint">
+                      快照目标路径：<code>{bridgeInfo.snapshot_path}</code>
+                      <br />
                       已有自定义状态栏脚本时，可将 command 改为：
                       <code>{bridgeInfo.wrap_command}</code>
                     </p>

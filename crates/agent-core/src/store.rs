@@ -215,6 +215,22 @@ impl Store {
                 Ok(None)
             }
             None => {
+                if let Some(active_key) = active_quota_account_key_conn(&db, provider)? {
+                    if let Some(raw) = db
+                        .query_row(
+                            "SELECT data FROM quota_snapshots WHERE provider=?1 AND account_key=?2",
+                            rusqlite::params![provider, active_key],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()?
+                    {
+                        let q = deserialize_stored_quota(provider, &raw)?;
+                        if quota_has_effective_data(&q) {
+                            return Ok(Some(q));
+                        }
+                    }
+                    return Ok(None);
+                }
                 let mut stmt = db.prepare(
                     "SELECT data FROM quota_snapshots
                      WHERE provider=?1
@@ -241,6 +257,10 @@ impl Store {
                 Ok(None)
             }
         }
+    }
+    pub fn has_active_quota_account(&self, provider: &str) -> Result<bool> {
+        let db = self.connect()?;
+        Ok(active_quota_account_key_conn(&db, provider)?.is_some())
     }
     pub fn list_quota_snapshots(&self, provider: &str) -> Result<Vec<crate::quota::Quota>> {
         self.enabled_agent(provider)?;
@@ -299,14 +319,32 @@ impl Store {
             };
         }
         let account_key = quota_snapshot_account_key(&stored);
+        let explicit_identity = quota_has_explicit_identity(&stored);
         let mut db = self.connect()?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let active_key = active_quota_account_key_conn(&tx, provider)?;
 
-        // Check payload effectiveness BEFORE per-account insert/merge so `{}` never crowds out valid data.
+        // Check payload effectiveness BEFORE per-account insert/merge so `{}` never crowds out valid data,
+        // while an explicit-identity empty payload switches active account and never leaks another account's quota.
         if !quota_has_effective_data(&stored) {
-            if let Some(prev) = latest_effective_quota_tx(&tx, provider, Some(&account_key))?
-                .or(latest_effective_quota_tx(&tx, provider, None)?)
-            {
+            if explicit_identity {
+                set_active_quota_account_key_tx(&tx, provider, &account_key)?;
+                if let Some(prev) = latest_effective_quota_tx(&tx, provider, Some(&account_key))? {
+                    tx.commit()?;
+                    return Ok((
+                        Some(prev),
+                        false,
+                        Some("新载荷未包含有效额度数据，已保留该账号上次有效快照".into()),
+                    ));
+                }
+                tx.commit()?;
+                return Ok((None, false, Some("该账号暂无有效额度快照".into())));
+            }
+            let prev = match active_key.as_deref() {
+                Some(k) => latest_effective_quota_tx(&tx, provider, Some(k))?,
+                None => latest_effective_quota_tx(&tx, provider, None)?,
+            };
+            if let Some(prev) = prev {
                 tx.commit()?;
                 return Ok((
                     Some(prev),
@@ -314,8 +352,13 @@ impl Store {
                     Some("新载荷未包含有效额度数据，已保留上次有效快照".into()),
                 ));
             }
+            let msg = if active_key.is_some() {
+                "该账号暂无有效额度快照"
+            } else {
+                "暂无有效额度快照"
+            };
             tx.commit()?;
-            return Ok((None, false, Some("暂无有效额度快照".into())));
+            return Ok((None, false, Some(msg.into())));
         }
 
         let existing_raw: Option<String> = tx
@@ -329,6 +372,9 @@ impl Store {
             let existing = deserialize_stored_quota(provider, &raw)?;
             if quota_has_effective_data(&existing) {
                 if stored.checked_at < existing.checked_at {
+                    if explicit_identity {
+                        set_active_quota_account_key_tx(&tx, provider, &account_key)?;
+                    }
                     tx.commit()?;
                     return Ok((
                         Some(existing),
@@ -337,6 +383,9 @@ impl Store {
                     ));
                 }
                 if existing == stored {
+                    if explicit_identity {
+                        set_active_quota_account_key_tx(&tx, provider, &account_key)?;
+                    }
                     tx.commit()?;
                     return Ok((
                         Some(existing),
@@ -353,6 +402,7 @@ impl Store {
              VALUES(?1, ?2, ?3, ?4, ?5)",
             rusqlite::params![provider, account_key, stored.checked_at, updated_at, encoded],
         )?;
+        set_active_quota_account_key_tx(&tx, provider, &account_key)?;
         if provider == "codex" {
             tx.execute("INSERT OR REPLACE INTO last_quota VALUES (1,?1)", [&encoded])?;
         }
@@ -363,6 +413,43 @@ impl Store {
 
 fn quota_has_effective_data(q: &crate::quota::Quota) -> bool {
     !q.windows.is_empty() || q.ai_credits.is_some()
+}
+
+fn quota_has_explicit_identity(q: &crate::quota::Quota) -> bool {
+    if q.account_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        return true;
+    }
+    let acc = q.account.trim();
+    !acc.is_empty() && acc != "未提供账号" && acc != "_default"
+}
+
+fn quota_active_account_meta_key(provider: &str) -> String {
+    format!("quota_active_account:{provider}")
+}
+
+fn active_quota_account_key_conn(db: &Connection, provider: &str) -> Result<Option<String>> {
+    let key = quota_active_account_meta_key(provider);
+    let raw: Option<String> = db
+        .query_row("SELECT value FROM meta WHERE key=?1", [&key], |r| r.get(0))
+        .optional()?;
+    Ok(raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+}
+
+fn set_active_quota_account_key_tx(
+    tx: &rusqlite::Transaction<'_>,
+    provider: &str,
+    account_key: &str,
+) -> Result<()> {
+    let key = quota_active_account_meta_key(provider);
+    tx.execute(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
+        rusqlite::params![key, account_key],
+    )?;
+    Ok(())
 }
 
 fn latest_effective_quota_tx(

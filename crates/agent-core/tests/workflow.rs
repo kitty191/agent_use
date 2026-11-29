@@ -2712,6 +2712,8 @@ fn antigravity_statusline_parses_pools_models_amounts_resets_and_separates_conte
             },
             "legacy-pool": {
                 "remaining_fraction": 0.0,
+                "reset_time": "1970-01-01T00:00:00Z",
+                "reset_in_seconds": 0,
                 "disabled": true
             }
         }
@@ -2744,6 +2746,7 @@ fn antigravity_statusline_parses_pools_models_amounts_resets_and_separates_conte
     let disabled_w = q1.windows.iter().find(|w| w.pool == "legacy-pool").unwrap();
     assert!(disabled_w.disabled);
     assert_eq!(disabled_w.remaining_percent, Some(0.0));
+    assert_eq!(disabled_w.reset, None);
 
     // Re-reading an unchanged file preserves exact checked_at (used to detect fresh=false without bumping time).
     let q2 = quota::read_antigravity_statusline(&snap_path)?;
@@ -3316,5 +3319,505 @@ fn antigravity_statusline_bridge_cleans_temp_files_and_preserves_upstream_output
     let snap_nz = quota::read_antigravity_statusline(&snap_path)?;
     assert_eq!(snap_nz.checked_at, 1796000099);
     assert_eq!(snap_nz.windows[0].remaining_percent, Some(42.0));
+    let directory_target = dir.path().join("directory instead of snapshot");
+    fs::create_dir(&directory_target)?;
+    let (code, output) = run_bridge(payload_nz, ("AGENT_USE_ANTIGRAVITY_STATUSLINE_PATH", &directory_target), "7")?;
+    assert_eq!(code, 7);
+    assert_eq!(output, format!("CUSTOM_BAR|{payload_nz}\n"));
+    assert!(fs::read_dir(&directory_target)?.next().is_none());
+    Ok(())
+}
+
+#[test]
+fn account_switch_empty_snapshot_clears_previous_account_across_refresh_and_restart()
+-> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let db_path = dir.path().join("account_switch.sqlite");
+    let store = Store::open(&db_path)?;
+    store.settings(false, || vec![agent("antigravity", "installed")])?;
+    store.select(vec!["antigravity".into()])?;
+
+    // 1. Save Alice 37% at t=300.
+    let alice_37 = quota::parse_antigravity_statusline_value(
+        &json!({
+            "product": "antigravity",
+            "email": "alice@example.com",
+            "captured_at": 300,
+            "quota": {"gemini-5h": {"remaining_fraction": 0.37, "reset_in_seconds": 3600}}
+        }),
+        300,
+    )?;
+    let (eff, upd, _) = store.merge_quota_for("antigravity", &alice_37)?;
+    assert!(upd && eff.as_ref().unwrap().windows[0].remaining_percent == Some(37.0));
+
+    // 2. Anonymous `{}` keeps Alice 37% & Alice label (both refresh and reopen).
+    let anon_empty = quota::parse_antigravity_statusline_value(&json!({}), 350)?;
+    let (eff_anon, upd_anon, note_anon) = store.merge_quota_for("antigravity", &anon_empty)?;
+    assert!(!upd_anon && note_anon.is_some());
+    let eff_anon = eff_anon.expect("anonymous {} must keep Alice 37%");
+    assert_eq!(eff_anon.account, "a***@example.com");
+    assert_eq!(eff_anon.windows[0].remaining_percent, Some(37.0));
+
+    // 3. Explicit Bob identity with empty quota (Bob has NEVER had effective quota):
+    //    must NOT return Alice's 37%, must return None + "该账号暂无有效额度快照".
+    let bob_empty = quota::parse_antigravity_statusline_value(
+        &json!({
+            "product": "antigravity",
+            "email": "bob@example.com",
+            "captured_at": 400,
+            "quota": {}
+        }),
+        400,
+    )?;
+    let (eff_bob, upd_bob, note_bob) = store.merge_quota_for("antigravity", &bob_empty)?;
+    assert!(!upd_bob && eff_bob.is_none(), "empty Bob must not return Alice's quota");
+    assert_eq!(note_bob.as_deref(), Some("该账号暂无有效额度快照"));
+
+    // No phantom row inserted for Bob; Alice's row stays preserved under Alice's key.
+    let raw_rows: i64 = store.connect()?.query_row(
+        "SELECT COUNT(*) FROM quota_snapshots WHERE provider='antigravity'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(raw_rows, 1);
+    assert_eq!(
+        store
+            .cached_quota_for("antigravity", alice_37.account_id.as_deref())?
+            .unwrap()
+            .windows[0]
+            .remaining_percent,
+        Some(37.0)
+    );
+
+    // 4. Reopen app: default cached_quota_for("antigravity", None) must STILL be None (never Alice!),
+    //    and subsequent anonymous `{}` must not resurrect Alice either.
+    let reopened = Store::open(&db_path)?;
+    assert!(reopened.has_active_quota_account("antigravity")?);
+    assert!(
+        reopened.cached_quota_for("antigravity", None)?.is_none(),
+        "reopen after switching to empty Bob must not show Alice's 37%"
+    );
+    let (eff_anon2, _, note_anon2) = reopened.merge_quota_for("antigravity", &anon_empty)?;
+    assert!(eff_anon2.is_none());
+    assert_eq!(note_anon2.as_deref(), Some("该账号暂无有效额度快照"));
+
+    // 5. Bob receives valid 62% (t=500), then Alice 37% (t=600), then Bob empty (t=700):
+    //    Bob empty must look up ONLY Bob's own 62% (never Alice's 37%) across refresh & reopen.
+    let bob_62 = quota::parse_antigravity_statusline_value(
+        &json!({
+            "product": "antigravity",
+            "email": "bob@example.com",
+            "captured_at": 500,
+            "quota": {"gemini-5h": {"remaining_fraction": 0.62}}
+        }),
+        500,
+    )?;
+    let (eff_b62, upd_b62, _) = reopened.merge_quota_for("antigravity", &bob_62)?;
+    assert!(upd_b62 && eff_b62.unwrap().windows[0].remaining_percent == Some(62.0));
+
+    let alice_t600 = quota::parse_antigravity_statusline_value(
+        &json!({
+            "product": "antigravity",
+            "email": "alice@example.com",
+            "captured_at": 600,
+            "quota": {"gemini-5h": {"remaining_fraction": 0.37}}
+        }),
+        600,
+    )?;
+    let _ = reopened.merge_quota_for("antigravity", &alice_t600)?;
+
+    let bob_empty_t700 = quota::parse_antigravity_statusline_value(
+        &json!({
+            "product": "antigravity",
+            "email": "bob@example.com",
+            "captured_at": 700,
+            "quota": {}
+        }),
+        700,
+    )?;
+    let (eff_bob_prev, upd_bob_prev, note_bob_prev) =
+        reopened.merge_quota_for("antigravity", &bob_empty_t700)?;
+    assert!(!upd_bob_prev && note_bob_prev.is_some());
+    let eff_bob_prev = eff_bob_prev.expect("Bob with prior 62% must recover Bob's own 62%");
+    assert_eq!(eff_bob_prev.account, "b***@example.com");
+    assert_eq!(eff_bob_prev.checked_at, 500);
+    assert_eq!(eff_bob_prev.windows[0].remaining_percent, Some(62.0));
+
+    let reopened2 = Store::open(&db_path)?;
+    let after_reopen = reopened2.cached_quota_for("antigravity", None)?.unwrap();
+    assert_eq!(after_reopen.account, "b***@example.com");
+    assert_eq!(after_reopen.windows[0].remaining_percent, Some(62.0));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn bridge_info_commands_include_custom_target_with_spaces_and_single_quotes_in_isolated_env()
+-> anyhow::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+
+    let src_bridge = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/antigravity-statusline-bridge.sh");
+    let dir = tempdir()?;
+
+    // Paths containing BOTH spaces AND single quotes!
+    let app_res = dir
+        .path()
+        .join("Bob's Apps/Agent Use.app/Contents/Resources");
+    let custom_data_dir = dir.path().join("Alice's Data Dir/custom snapshot");
+    let unrelated_home = dir.path().join("cli_unrelated_home");
+    let isolated_tmp = dir.path().join("cli_isolated_tmp");
+    fs::create_dir_all(&app_res)?;
+    fs::create_dir_all(&unrelated_home)?;
+    fs::create_dir_all(&isolated_tmp)?;
+
+    let bridge = app_res.join("antigravity-statusline-bridge.sh");
+    fs::copy(&src_bridge, &bridge)?;
+    fs::set_permissions(&bridge, fs::Permissions::from_mode(0o755))?;
+    let custom_snapshot = custom_data_dir.join("antigravity_statusline.json");
+
+    let info = quota::build_antigravity_bridge_info(&bridge, &custom_snapshot)?;
+    let parsed_settings: serde_json::Value = serde_json::from_str(&info.settings_snippet)?;
+    let settings_cmd = parsed_settings["statusLine"]["command"]
+        .as_str()
+        .expect("settings_snippet must contain statusLine.command");
+    assert!(
+        settings_cmd.contains("--target "),
+        "settings command must include --target: {settings_cmd}"
+    );
+    assert!(
+        info.wrap_command.contains("--target "),
+        "wrap_command must include --target: {}",
+        info.wrap_command
+    );
+
+    // 1. Execute copied settings_snippet command in a completely separate CLI env (no AGENT_USE_* vars!).
+    let payload1 = r#"{"product":"antigravity","email":"cli.user@example.com","captured_at":1796100001,"quota":{"gemini-5h":{"remaining_fraction":0.74}}}"#;
+    let mut child1 = Command::new("sh")
+        .arg("-c")
+        .arg(settings_cmd)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &unrelated_home)
+        .env("TMPDIR", &isolated_tmp)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child1.stdin.as_mut().unwrap().write_all(payload1.as_bytes())?;
+    let out1 = child1.wait_with_output()?;
+    assert_eq!(
+        out1.status.code(),
+        Some(0),
+        "copied settings command failed: stderr={}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    assert!(
+        custom_snapshot.is_file(),
+        "copied settings command must write to custom snapshot path"
+    );
+    assert!(
+        !unrelated_home
+            .join("Library/Application Support/dev.agentuse.desktop/antigravity_statusline.json")
+            .exists(),
+        "must not write to default HOME directory instead of custom target"
+    );
+    let q1 = quota::read_antigravity_statusline(&custom_snapshot)?;
+    assert_eq!(q1.account, "c***@example.com");
+    assert_eq!(q1.windows[0].remaining_percent, Some(74.0));
+
+    // 2. Execute copied wrap_command with a real upstream script at ~/.gemini/antigravity-cli/statusline.sh
+    //    inside the unrelated CLI HOME -> preserves stdout & updates custom_snapshot!
+    let cli_cfg_dir = unrelated_home.join(".gemini/antigravity-cli");
+    fs::create_dir_all(&cli_cfg_dir)?;
+    let user_statusline = cli_cfg_dir.join("statusline.sh");
+    fs::write(
+        &user_statusline,
+        "#!/usr/bin/env sh\ncat >/dev/null\nprintf 'WRAPPED_OK\\n'\n",
+    )?;
+    fs::set_permissions(&user_statusline, fs::Permissions::from_mode(0o755))?;
+
+    let payload2 = r#"{"product":"antigravity","email":"wrap.user@example.com","captured_at":1796100002,"quota":{"gemini-5h":{"remaining_fraction":0.61}}}"#;
+    let mut child2 = Command::new("sh")
+        .arg("-c")
+        .arg(&info.wrap_command)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &unrelated_home)
+        .env("TMPDIR", &isolated_tmp)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child2.stdin.as_mut().unwrap().write_all(payload2.as_bytes())?;
+    let out2 = child2.wait_with_output()?;
+    assert_eq!(
+        out2.status.code(),
+        Some(0),
+        "copied wrap_command failed: stderr={}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out2.stdout), "WRAPPED_OK\n");
+    let q2 = quota::read_antigravity_statusline(&custom_snapshot)?;
+    assert_eq!(q2.account, "w***@example.com");
+    assert_eq!(q2.windows[0].remaining_percent, Some(61.0));
+    assert!(
+        fs::read_dir(&isolated_tmp)?.next().is_none(),
+        "isolated TMPDIR must have 0 leftover files"
+    );
+    Ok(())
+}
+
+#[test]
+fn explicit_statusline_source_never_falls_back_to_default_dir_and_recovers_when_restored()
+-> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let data_dir = dir.path().join("default_data");
+    let home_dir = dir.path().join("home");
+    let explicit_dir = dir.path().join("explicit_source");
+    fs::create_dir_all(&data_dir)?;
+    fs::create_dir_all(&home_dir)?;
+    fs::create_dir_all(&explicit_dir)?;
+
+    // Default directory holds Alice's old 37% snapshot file.
+    let default_alice_file = data_dir.join("antigravity_statusline.json");
+    fs::write(
+        &default_alice_file,
+        json!({
+            "product": "antigravity",
+            "email": "alice@example.com",
+            "captured_at": 300,
+            "quota": {"gemini-5h": {"remaining_fraction": 0.37}}
+        })
+        .to_string(),
+    )?;
+
+    // Explicit file holds Bob's identity with empty quota.
+    let explicit_bob_file = explicit_dir.join("bob_statusline.json");
+    fs::write(
+        &explicit_bob_file,
+        json!({
+            "product": "antigravity",
+            "email": "bob@example.com",
+            "captured_at": 400,
+            "quota": {}
+        })
+        .to_string(),
+    )?;
+
+    let db_path = data_dir.join("monitor.sqlite");
+    let store = Store::open(&db_path)?;
+    store.settings(false, || vec![agent("antigravity", "installed")])?;
+    store.select(vec!["antigravity".into()])?;
+
+    // Seed Alice 37% in DB (e.g. from prior session before switching to explicit source).
+    let alice_snap = quota::read_antigravity_statusline(&default_alice_file)?;
+    let _ = store.merge_quota_for("antigravity", &alice_snap)?;
+
+    // 1. Read explicit Bob empty file -> clears Alice, returns None + "该账号暂无有效额度快照".
+    let found1 = quota::discover_antigravity_statusline_path_with_explicit(
+        Some(&explicit_bob_file),
+        &data_dir,
+        &home_dir,
+    );
+    assert_eq!(found1.as_deref(), Some(explicit_bob_file.as_path()));
+    let bob_empty = quota::read_antigravity_statusline(&explicit_bob_file)?;
+    let (eff1, _, note1) = store.merge_quota_for("antigravity", &bob_empty)?;
+    assert!(eff1.is_none());
+    assert_eq!(note1.as_deref(), Some("该账号暂无有效额度快照"));
+
+    // 2. Remove explicit file & simulate auto-poll refresh: MUST NOT fall back to default_alice_file!
+    fs::remove_file(&explicit_bob_file)?;
+    let found_missing = quota::discover_antigravity_statusline_path_with_explicit(
+        Some(&explicit_bob_file),
+        &data_dir,
+        &home_dir,
+    );
+    assert!(
+        found_missing.is_none(),
+        "explicit source missing must return None instead of falling back to default Alice file"
+    );
+    assert!(store.cached_quota_for("antigravity", None)?.is_none());
+    assert!(store.has_active_quota_account("antigravity")?);
+
+    // 3. Reopen DB while explicit file is still absent -> still None (never Alice 37%!).
+    let reopened = Store::open(&db_path)?;
+    assert!(
+        quota::discover_antigravity_statusline_path_with_explicit(
+            Some(&explicit_bob_file),
+            &data_dir,
+            &home_dir,
+        )
+        .is_none()
+    );
+    assert!(reopened.cached_quota_for("antigravity", None)?.is_none());
+    assert!(reopened.has_active_quota_account("antigravity")?);
+
+    // 4. Restore explicit file with Bob's valid 55% -> reads Bob 55%!
+    fs::write(
+        &explicit_bob_file,
+        json!({
+            "product": "antigravity",
+            "email": "bob@example.com",
+            "captured_at": 500,
+            "quota": {"gemini-5h": {"remaining_fraction": 0.55}}
+        })
+        .to_string(),
+    )?;
+    let found_restored = quota::discover_antigravity_statusline_path_with_explicit(
+        Some(&explicit_bob_file),
+        &data_dir,
+        &home_dir,
+    );
+    assert_eq!(found_restored.as_deref(), Some(explicit_bob_file.as_path()));
+    let bob_55 = quota::read_antigravity_statusline(&explicit_bob_file)?;
+    let (eff_restored, upd_restored, _) = reopened.merge_quota_for("antigravity", &bob_55)?;
+    let eff_restored = eff_restored.expect("restored explicit Bob file must load Bob 55%");
+    assert!(upd_restored);
+    assert_eq!(eff_restored.account, "b***@example.com");
+    assert!((eff_restored.windows[0].remaining_percent.unwrap() - 55.0).abs() < 1e-9);
+
+    // 5. Remove explicit file again -> retains Bob's own 55% cache (still never Alice 37%).
+    fs::remove_file(&explicit_bob_file)?;
+    assert!(
+        quota::discover_antigravity_statusline_path_with_explicit(
+            Some(&explicit_bob_file),
+            &data_dir,
+            &home_dir,
+        )
+        .is_none()
+    );
+    let bob_cached = Store::open(&db_path)?
+        .cached_quota_for("antigravity", None)?
+        .unwrap();
+    assert_eq!(bob_cached.account, "b***@example.com");
+    assert!((bob_cached.windows[0].remaining_percent.unwrap() - 55.0).abs() < 1e-9);
+
+    // 6. Only when no explicit source is configured does default discovery find default_alice_file.
+    let found_default =
+        quota::discover_antigravity_statusline_path_with_explicit(None, &data_dir, &home_dir);
+    assert_eq!(found_default.as_deref(), Some(default_alice_file.as_path()));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn relative_custom_paths_resolve_against_app_cwd_and_work_from_different_cli_cwd()
+-> anyhow::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+
+    let src_bridge = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/antigravity-statusline-bridge.sh");
+    let dir = tempdir()?;
+
+    let app_cwd = dir.path().join("app launch cwd");
+    let cli_cwd = dir.path().join("cli different cwd");
+    let cli_home = dir.path().join("cli_home");
+    let cli_tmp = dir.path().join("cli_tmp");
+    let app_res = dir.path().join("Bob's Apps/Agent Use.app/Contents/Resources");
+    for d in [&app_cwd, &cli_cwd, &cli_home, &cli_tmp, &app_res] {
+        fs::create_dir_all(d)?;
+    }
+
+    let bridge = app_res.join("antigravity-statusline-bridge.sh");
+    fs::copy(&src_bridge, &bridge)?;
+    fs::set_permissions(&bridge, fs::Permissions::from_mode(0o755))?;
+
+    // Target file & parent dir do NOT exist yet, and path is relative with spaces & single quote!
+    let rel_snapshot = std::path::Path::new("relative dir/Bob's snap/snapshot.json");
+    let rel_data_dir = std::path::Path::new("relative data/agent use");
+
+    let resolved_data_dir = quota::resolve_path_from_cwd(rel_data_dir, &app_cwd);
+    let resolved_snap = quota::preferred_antigravity_statusline_path_with_explicit(
+        Some(rel_snapshot),
+        &resolved_data_dir,
+        &app_cwd,
+    );
+    assert!(resolved_data_dir.is_absolute());
+    assert!(resolved_snap.is_absolute());
+    assert!(
+        resolved_snap.starts_with(fs::canonicalize(&app_cwd)?),
+        "resolved snapshot must anchor at app_cwd, got: {resolved_snap:?}"
+    );
+    assert!(!resolved_snap.exists(), "target file does not exist yet on first config");
+
+    let info = quota::build_antigravity_bridge_info_from_cwd(&bridge, rel_snapshot, &app_cwd)?;
+    assert_eq!(std::path::Path::new(&info.snapshot_path), resolved_snap.as_path());
+    let parsed: serde_json::Value = serde_json::from_str(&info.settings_snippet)?;
+    let settings_cmd = parsed["statusLine"]["command"].as_str().unwrap();
+
+    // 1. Run copied settings command from cli_cwd (different cwd, clean env) -> writes under app_cwd!
+    let p1 = r#"{"product":"antigravity","email":"rel.user@example.com","captured_at":1796200001,"quota":{"gemini-5h":{"remaining_fraction":0.71}}}"#;
+    let mut c1 = Command::new("sh")
+        .arg("-c")
+        .arg(settings_cmd)
+        .current_dir(&cli_cwd)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &cli_home)
+        .env("TMPDIR", &cli_tmp)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    c1.stdin.as_mut().unwrap().write_all(p1.as_bytes())?;
+    let out1 = c1.wait_with_output()?;
+    assert_eq!(out1.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&out1.stderr));
+    assert!(resolved_snap.is_file(), "must write under app_cwd");
+    assert!(!cli_cwd.join("relative dir").exists(), "must NOT write under cli_cwd");
+    let q1 = quota::read_antigravity_statusline(&resolved_snap)?;
+    assert_eq!(q1.windows[0].remaining_percent, Some(71.0));
+
+    // 2. Run copied wrap_command from cli_cwd with upstream script -> preserves stdout & updates same file!
+    let cli_cfg = cli_home.join(".gemini/antigravity-cli");
+    fs::create_dir_all(&cli_cfg)?;
+    let user_sl = cli_cfg.join("statusline.sh");
+    fs::write(&user_sl, "#!/usr/bin/env sh\ncat >/dev/null\nprintf 'REL_WRAP_OK\\n'\n")?;
+    fs::set_permissions(&user_sl, fs::Permissions::from_mode(0o755))?;
+
+    let p2 = r#"{"product":"antigravity","email":"rel.user@example.com","captured_at":1796200002,"quota":{"gemini-5h":{"remaining_fraction":0.83}}}"#;
+    let mut c2 = Command::new("sh")
+        .arg("-c")
+        .arg(&info.wrap_command)
+        .current_dir(&cli_cwd)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &cli_home)
+        .env("TMPDIR", &cli_tmp)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    c2.stdin.as_mut().unwrap().write_all(p2.as_bytes())?;
+    let out2 = c2.wait_with_output()?;
+    assert_eq!(out2.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&out2.stderr));
+    assert_eq!(String::from_utf8_lossy(&out2.stdout), "REL_WRAP_OK\n");
+    assert!(!cli_cwd.join("relative dir").exists());
+    let q2 = quota::read_antigravity_statusline(&resolved_snap)?;
+    assert_eq!(q2.windows[0].remaining_percent, Some(83.0));
+    assert!(fs::read_dir(&cli_tmp)?.next().is_none());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn snapshot_path_follows_symlink_before_parent_component() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let launch = dir.path().join("launch");
+    let actual = dir.path().join("actual");
+    fs::create_dir(&launch)?;
+    fs::create_dir_all(actual.join("child"))?;
+    std::os::unix::fs::symlink(actual.join("child"), launch.join("link"))?;
+
+    let input = std::path::Path::new("link/../new/snapshot.json");
+    let resolved = quota::resolve_path_from_cwd(input, &launch);
+    fs::create_dir_all(resolved.parent().unwrap())?;
+    fs::write(&resolved, b"{}")?;
+    assert_eq!(fs::read(launch.join(input))?, b"{}");
+    assert!(!launch.join("new").exists());
     Ok(())
 }

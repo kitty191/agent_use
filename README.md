@@ -45,7 +45,7 @@ AGENT_USE_DATA_DIR="$TMP_DIR" "target/release/bundle/macos/Agent Use.app/Content
 }
 ```
 
-若已有自定义状态栏脚本，只需将其路径作为参数传给桥接脚本（如 `"'/Applications/Agent Use.app/Contents/Resources/antigravity-statusline-bridge.sh' ~/.gemini/antigravity-cli/statusline.sh"`），即可完整保留原有状态栏输出、退出码与零临时文件残留，并将官方 JSON 原子写入 `~/Library/Application Support/dev.agentuse.desktop/antigravity_statusline.json`。
+若已有自定义状态栏脚本，只需将其路径作为参数传给桥接脚本（如 `"'/Applications/Agent Use.app/Contents/Resources/antigravity-statusline-bridge.sh' --target '/Users/<你的用户名>/Library/Application Support/dev.agentuse.desktop/antigravity_statusline.json' ~/.gemini/antigravity-cli/statusline.sh"`，应用内一键复制会自动带上当前生效的 `--target` 快照路径），即可完整保留原有状态栏输出、退出码与零临时文件残留，并将官方 JSON 原子写入应用实际读取的快照位置。
 - **历史用量统计**：顶部切换到「历史用量」直接查询 SQLite，每页聚焦单个自然周期并随粒度翻页：按日查看单天、按周看该自然周（周一起算）与逐日明细、按月看该自然月与逐日明细、按年看该自然年与逐月明细；支持按平台筛选、单独标注该平台最早记录，本周/本月/今年均统计至本地今天，过去周期按完整自然周期汇总；同时支持已停用平台历史回看与实时只读刷新，区分「无已记录用量」「明确为 0」「用量不完整」「旧版记录值」。
 - **DeepSeek 桌面端等**：当前展示本机发现状态，账号、Token 和额度采集取决于各自数据源后续验证。
 

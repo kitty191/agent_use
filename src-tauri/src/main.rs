@@ -6,7 +6,7 @@ use agent_core::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 use tauri::{Manager, State};
@@ -15,6 +15,7 @@ struct App {
     db: Arc<Store>,
     home: PathBuf,
     data_dir: PathBuf,
+    explicit_statusline_path: Option<PathBuf>,
     querying: Mutex<HashSet<String>>,
     monitors: Mutex<HashMap<String, Arc<Mutex<usage::Monitor>>>>,
 }
@@ -54,7 +55,10 @@ fn antigravity_bridge_info(
                 "/Applications/Agent Use.app/Contents/Resources/antigravity-statusline-bridge.sh",
             )
         });
-    let snapshot_path = app.data_dir.join("antigravity_statusline.json");
+    let snapshot_path = app
+        .explicit_statusline_path
+        .clone()
+        .unwrap_or_else(|| app.data_dir.join("antigravity_statusline.json"));
     quota::build_antigravity_bridge_info(&script_path, &snapshot_path).map_err(|e| e.to_string())
 }
 
@@ -132,7 +136,11 @@ async fn refresh_provider_quota_inner(
         app.db
             .enabled_agent("antigravity")
             .map_err(|e| e.to_string())?;
-        if let Some(path) = quota::discover_antigravity_statusline_path(&app.data_dir, &app.home) {
+        if let Some(path) = quota::discover_antigravity_statusline_path_with_explicit(
+            app.explicit_statusline_path.as_deref(),
+            &app.data_dir,
+            &app.home,
+        ) {
             let snapshot = quota::read_antigravity_statusline(&path).map_err(|e| e.to_string())?;
             let (effective, _updated, note) = app
                 .db
@@ -149,8 +157,14 @@ async fn refresh_provider_quota_inner(
             .db
             .cached_quota_for("antigravity", None)
             .map_err(|e| e.to_string())?;
+        let has_active = app
+            .db
+            .has_active_quota_account("antigravity")
+            .map_err(|e| e.to_string())?;
         let msg = if cached.is_some() {
             "未检测到新的 Antigravity CLI statusLine 快照，保留上次采集结果；桌面版可在 Antigravity 设置 → Models 查看"
+        } else if has_active {
+            "该账号暂无有效额度快照"
         } else {
             "当前仅检测到 Antigravity 桌面版，模型限额请在 Antigravity 设置 → Models 查看；若使用 Antigravity CLI，可复制下方桥接配置接入 statusLine 快照。"
         };
@@ -218,10 +232,14 @@ fn usage_history(
 fn main() {
     tauri::Builder::default()
         .setup(|app| {
+            let startup_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
             let path = std::env::var_os("AGENT_USE_DATA_DIR")
                 .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
+                .map(|v| quota::resolve_path_from_cwd(Path::new(&v), &startup_cwd))
                 .unwrap_or(app.path().app_local_data_dir()?);
+            let explicit_statusline_path = std::env::var_os("AGENT_USE_ANTIGRAVITY_STATUSLINE_PATH")
+                .filter(|v| !v.is_empty())
+                .map(|v| quota::resolve_path_from_cwd(Path::new(&v), &startup_cwd));
             std::fs::create_dir_all(&path)?;
             let db = Store::open(&path.join("monitor.sqlite"))?;
             let home = app.path().home_dir()?;
@@ -234,6 +252,7 @@ fn main() {
                 db: Arc::new(db),
                 home,
                 data_dir: path,
+                explicit_statusline_path,
                 querying: Mutex::default(),
                 monitors: Mutex::default(),
             });
