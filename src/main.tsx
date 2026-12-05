@@ -11,7 +11,12 @@ import { invoke } from "@tauri-apps/api/core";
 import { HistoryView, type TokenParts } from "./HistoryView";
 import "./style.css";
 
-type Agent = { id: string; name: string; status: string };
+type Agent = {
+  id: string;
+  name: string;
+  status: string;
+  binary?: string | null;
+};
 type Settings = { agents: Agent[]; enabled: string[]; confirmed: boolean };
 type SourceStatus = "active" | "partial" | "waiting";
 type Usage = {
@@ -63,6 +68,8 @@ type QuotaRefreshResult = {
   quota: Quota | null;
   fresh: boolean;
   message: string | null;
+  error?: string | null;
+  retry_after_secs?: number | null;
 };
 type BridgeInfo = {
   script_path: string;
@@ -105,17 +112,26 @@ type QuotaState = {
   note: string;
   retryAt: number;
 };
+type StatsEntry = {
+  data: DashboardStats | null;
+  error: string;
+  loading: boolean;
+};
 
 type ThemeMode = "dark" | "light" | "system";
 type PageView = "dashboard" | "history" | "settings";
 type ActivityMode = "daily" | "weekly" | "cumulative";
 type UsageReadState = "loading" | "active" | "partial" | "waiting" | "error";
 type PendingAction = "idle" | "initial" | "rescan" | "save";
+type ActivityKind = "verified" | "zero" | "incomplete" | "legacy" | "empty";
+type QuotaTone = "healthy" | "warn" | "danger" | "muted";
 
 const USAGE_PROVIDERS = new Set(["codex", "claude", "antigravity"]);
 const QUOTA_PROVIDERS = new Set(["codex", "antigravity"]);
 const supportsLocalUsage = (id: string) => USAGE_PROVIDERS.has(id);
 const supportsQuota = (id: string) => QUOTA_PROVIDERS.has(id);
+const hasTauriRuntime = () =>
+  typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
 const SHORT_NAME: Record<string, string> = {
   codex: "Codex",
@@ -145,7 +161,7 @@ const capability = (id: string) =>
     : id === "claude"
       ? "本机对话日志 Token · 离线统计"
       : id === "antigravity"
-        ? "本机对话日志 Token · CLI statusLine / 官方设置限额"
+        ? "本机对话日志 Token · 官方 CLI 实时额度 / statusLine 快照"
         : "已发现平台 · 用量与限额来源待验证";
 
 function formatCompactTokens(n: number | null | undefined): string {
@@ -165,20 +181,25 @@ function formatCompactTokens(n: number | null | undefined): string {
   return Math.round(n).toLocaleString();
 }
 
-function formatClockHM(seconds: number): string {
+function formatClockHMS(seconds: number): string {
   return new Date(seconds * 1000).toLocaleTimeString("zh-CN", {
     hour: "2-digit",
     minute: "2-digit",
+    second: "2-digit",
     hour12: false,
   });
 }
 
 function formatDateTime(seconds: number): string {
-  return new Date(seconds * 1000).toLocaleString("zh-CN", {
+  const date = new Date(seconds * 1000);
+  const nowYear = new Date().getFullYear();
+  return date.toLocaleString("zh-CN", {
+    ...(date.getFullYear() !== nowYear ? { year: "numeric" } : {}),
     month: "short",
     day: "numeric",
     hour: "2-digit",
     minute: "2-digit",
+    hour12: false,
   });
 }
 
@@ -207,11 +228,29 @@ function formatPlanLabel(plan: string | null | undefined): string {
     .join(" ");
 }
 
+function formatCooldownRemaining(seconds: number): string {
+  const s = Math.max(1, Math.ceil(seconds));
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return m > 0 ? `${m}分${rem}秒` : `${rem}秒`;
+}
+
 function windowRemainingPercent(w: WindowData): number | null {
   if (w.remaining_percent != null && Number.isFinite(w.remaining_percent)) {
     return Math.max(0, Math.min(100, w.remaining_percent));
   }
   return null;
+}
+
+function windowRemainingAmount(w: WindowData): number | null {
+  if (w.remaining_amount != null && Number.isFinite(w.remaining_amount)) {
+    return w.remaining_amount;
+  }
+  return null;
+}
+
+function windowStableKey(w: WindowData): string {
+  return `${w.pool.trim().toLowerCase()}::${w.minutes ?? ""}::${(w.label ?? "").trim()}`;
 }
 
 function formatKnownPoolTitle(pool: string): string | null {
@@ -236,16 +275,16 @@ function formatKnownPoolPill(pool: string): string | null {
     case "gemini-5h":
       return "Gemini 5h";
     case "3p-weekly":
-      return "3P 周";
+      return "第三方 周";
     case "3p-5h":
-      return "3P 5h";
+      return "第三方 5h";
     default:
       return null;
   }
 }
 
 function windowTitle(w: WindowData): string {
-  if (w.label) return w.label;
+  if (w.label && w.label.trim()) return w.label.trim();
   const known = formatKnownPoolTitle(w.pool);
   if (known) return known;
   if (w.minutes) {
@@ -260,7 +299,10 @@ function windowTitle(w: WindowData): string {
 }
 
 function windowPillTitle(w: WindowData): string {
-  if (w.label) return w.label.length > 10 ? w.label.slice(0, 10) : w.label;
+  if (w.label && w.label.trim()) {
+    const trimmed = w.label.trim();
+    return trimmed.length > 10 ? trimmed.slice(0, 10) : trimmed;
+  }
   const known = formatKnownPoolPill(w.pool);
   if (known) return known;
   if (w.minutes) {
@@ -294,7 +336,7 @@ function formatResetPill(seconds: number): string {
   return `${Math.max(1, m)}分重置`;
 }
 
-function quotaTone(remaining: number): "healthy" | "warn" | "danger" {
+function quotaTone(remaining: number): QuotaTone {
   if (remaining <= 15) return "danger";
   if (remaining <= 35) return "warn";
   return "healthy";
@@ -302,11 +344,12 @@ function quotaTone(remaining: number): "healthy" | "warn" | "danger" {
 
 function windowPriorityScore(w: WindowData): number {
   const rem = windowRemainingPercent(w);
+  const amt = windowRemainingAmount(w);
   const idText = `${w.label ?? ""} ${w.pool ?? ""}`;
   let score = 0;
   if (!w.disabled) score += 1000;
   if (w.reset != null) score += 200;
-  if (rem != null && rem < 100) score += 100;
+  if ((rem != null && rem < 100) || (rem == null && amt != null)) score += 100;
   if (w.minutes === 10080 || /周|week/i.test(idText)) score += 50;
   if (/gemini|codex/i.test(idText)) score += 10;
   if (w.minutes) score += Math.min(20, Math.floor(w.minutes / 600));
@@ -325,6 +368,127 @@ function pickDefaultWindowIndex(windows: WindowData[]): number {
     }
   });
   return bestIdx;
+}
+
+function resolveSelectedWindow(
+  windows: WindowData[],
+  savedKey: string | undefined,
+): WindowData | null {
+  if (windows.length === 0) return null;
+  if (savedKey) {
+    const match = windows.find((w) => windowStableKey(w) === savedKey);
+    if (match) return match;
+  }
+  return windows[pickDefaultWindowIndex(windows)] ?? windows[0];
+}
+
+function describeWindowValue(w: WindowData) {
+  const isDisabled = Boolean(w.disabled);
+  const remPct = windowRemainingPercent(w);
+  const amount = windowRemainingAmount(w);
+  const unit = w.unit?.trim() ?? "";
+  const usedPct =
+    remPct != null ? Math.max(0, Math.min(100, 100 - remPct)) : null;
+  const hasProgressBar = remPct != null;
+  const tone: QuotaTone = isDisabled
+    ? "muted"
+    : remPct != null
+      ? quotaTone(remPct)
+      : "healthy";
+
+  const amountLabel =
+    amount != null ? `${amount.toLocaleString()}${unit ? ` ${unit}` : ""}` : "";
+
+  let heroPrimary = "未提供";
+  let heroUnit = "";
+  let compactValue = "未提供";
+
+  if (remPct != null) {
+    heroPrimary = `${formatPercent(remPct)}%`;
+    heroUnit = amountLabel ? `剩余（${amountLabel}）` : "剩余";
+    compactValue = `${formatPercent(remPct)}%`;
+  } else if (amount != null) {
+    heroPrimary = amount.toLocaleString();
+    heroUnit = unit ? `${unit} 剩余` : "剩余";
+    compactValue = amountLabel;
+  } else if (isDisabled) {
+    heroPrimary = "已停用";
+    heroUnit = "";
+    compactValue = "已停用";
+  }
+
+  return {
+    isDisabled,
+    remPct,
+    usedPct,
+    amount,
+    unit,
+    hasProgressBar,
+    tone,
+    heroPrimary,
+    heroUnit,
+    compactValue,
+  };
+}
+
+type ActivitySummary = {
+  kind: ActivityKind;
+  compact: string;
+  detail: string;
+  caveatShort: string;
+  hasCaveat: boolean;
+};
+
+function describeActivity(
+  tokens: number | null,
+  verifiedSteps: number,
+  incompleteSteps: number,
+  legacySteps: number,
+): ActivitySummary {
+  const caveatParts: string[] = [];
+  if (incompleteSteps > 0) caveatParts.push(`另有 ${incompleteSteps} 步不完整`);
+  if (legacySteps > 0) caveatParts.push(`另有 ${legacySteps} 步旧版记录`);
+  const caveatJoin = caveatParts.join("、");
+
+  if (verifiedSteps > 0 && tokens != null) {
+    const isZero = tokens === 0;
+    const baseText = isZero
+      ? "已核验为 0 Tokens"
+      : `${tokens.toLocaleString()} Tokens`;
+    return {
+      kind: isZero ? "zero" : "verified",
+      compact: isZero ? "0" : formatCompactTokens(tokens),
+      detail: caveatJoin ? `${baseText}（仅含已核验部分 · ${caveatJoin}）` : baseText,
+      caveatShort: caveatJoin ? "仅含已核验" : "",
+      hasCaveat: caveatParts.length > 0,
+    };
+  }
+  if (incompleteSteps > 0) {
+    const extra = legacySteps > 0 ? `，旧版 ${legacySteps} 步` : "";
+    return {
+      kind: "incomplete",
+      compact: "不完整",
+      detail: `仅有不完整记录（${incompleteSteps} 步${extra}）`,
+      caveatShort: "仅有不完整记录",
+      hasCaveat: true,
+    };
+  }
+  if (legacySteps > 0) {
+    return {
+      kind: "legacy",
+      compact: "仅旧版",
+      detail: `仅有旧版记录（${legacySteps} 步，未计入已核验合计）`,
+      caveatShort: "仅有旧版记录",
+      hasCaveat: true,
+    };
+  }
+  return {
+    kind: "empty",
+    compact: "—",
+    detail: "无已记录用量",
+    caveatShort: "",
+    hasCaveat: false,
+  };
 }
 
 function formatParts(parts: TokenParts | null): string {
@@ -489,42 +653,69 @@ function intensityLevel(value: number, max: number): number {
 
 function TrendBand({
   stats,
-  todayOverride,
-  todayLabel,
+  todaySummary,
 }: {
   stats: DashboardStats | null;
-  todayOverride: number | null;
-  todayLabel: string;
+  todaySummary: ActivitySummary;
 }) {
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
   const points = stats?.daily_30d ?? [];
   const maxVal = useMemo(
-    () => Math.max(0, ...points.map((p) => p.tokens)),
+    () => Math.max(0, ...points.map((p) => (p.verified_steps > 0 ? p.tokens : 0))),
     [points],
   );
+  const agg30 = useMemo(() => {
+    const inc = points.reduce((s, p) => s + p.incomplete_steps, 0);
+    const leg = points.reduce((s, p) => s + p.legacy_steps, 0);
+    return describeActivity(
+      stats?.tokens_30d ?? null,
+      stats?.steps_30d ?? 0,
+      inc,
+      leg,
+    );
+  }, [points, stats]);
+
   const hovered = hoveredIdx != null ? points[hoveredIdx] ?? null : null;
-  const todayTokens = todayOverride ?? stats?.tokens_1d ?? null;
+  const hoveredSummary = hovered
+    ? describeActivity(
+        hovered.verified_steps > 0 ? hovered.tokens : null,
+        hovered.verified_steps,
+        hovered.incomplete_steps,
+        hovered.legacy_steps,
+      )
+    : null;
+
+  const leftVal = hoveredSummary ? hoveredSummary.compact : agg30.compact;
+  const leftTitle = hovered && hoveredSummary
+    ? `${hovered.date} · ${hoveredSummary.detail}`
+    : `近 30 天 · ${agg30.detail}`;
+  const leftSub = hovered && hoveredSummary
+    ? hoveredSummary.caveatShort
+      ? `${formatShortDate(hovered.date)} · ${hoveredSummary.caveatShort}`
+      : formatShortDate(hovered.date)
+    : agg30.caveatShort
+      ? `近 30 天 · ${agg30.caveatShort}`
+      : "近 30 天";
+
+  const leftWarn =
+    (hoveredSummary?.kind === "incomplete" || hoveredSummary?.kind === "legacy") ||
+    (!hoveredSummary && (agg30.kind === "incomplete" || agg30.kind === "legacy"));
+
+  const rightWarn =
+    todaySummary.kind === "incomplete" || todaySummary.kind === "legacy";
 
   return (
     <section className="obs-section trend-band" aria-label="近 30 天 Token 趋势">
       <div className="trend-stat-left">
         <span className="section-label">Token 趋势</span>
         <strong
-          className="trend-big-val"
-          title={
-            hovered
-              ? `${hovered.date}: ${hovered.tokens.toLocaleString()} Tokens`
-              : stats?.tokens_30d != null
-                ? `${stats.tokens_30d.toLocaleString()} Tokens`
-                : undefined
-          }
+          className={leftWarn ? "trend-big-val val-warn" : "trend-big-val"}
+          title={leftTitle}
         >
-          {hovered
-            ? formatCompactTokens(hovered.tokens)
-            : formatCompactTokens(stats?.tokens_30d)}
+          {leftVal}
         </strong>
-        <span className="section-sub">
-          {hovered ? formatShortDate(hovered.date) : "近 30 天"}
+        <span className="section-sub" title={leftTitle}>
+          {leftSub}
         </span>
       </div>
 
@@ -548,11 +739,29 @@ function TrendBand({
               legacy_steps: 0,
             }))
         ).map((pt, i) => {
-          const pct =
-            maxVal > 0 && pt.tokens > 0
-              ? Math.max(8, Math.round((pt.tokens / maxVal) * 100))
-              : 5;
-          const level = intensityLevel(pt.tokens, maxVal);
+          const info = describeActivity(
+            pt.verified_steps > 0 ? pt.tokens : null,
+            pt.verified_steps,
+            pt.incomplete_steps,
+            pt.legacy_steps,
+          );
+          let pct = 5;
+          let barClass = "trend-bar bar-lvl-0";
+          if (info.kind === "verified") {
+            pct =
+              maxVal > 0 && pt.tokens > 0
+                ? Math.max(10, Math.round((pt.tokens / maxVal) * 100))
+                : 10;
+            barClass = `trend-bar bar-lvl-${intensityLevel(pt.tokens, maxVal)}${
+              info.hasCaveat ? " bar-mixed" : ""
+            }`;
+          } else if (info.kind === "zero") {
+            pct = 8;
+            barClass = `trend-bar bar-zero${info.hasCaveat ? " bar-mixed" : ""}`;
+          } else if (info.kind === "incomplete" || info.kind === "legacy") {
+            pct = 16;
+            barClass = "trend-bar bar-caveat";
+          }
           return (
             <div
               key={pt.date}
@@ -561,15 +770,10 @@ function TrendBand({
               }
               onMouseEnter={() => setHoveredIdx(i)}
               title={
-                pt.month > 0
-                  ? `${pt.date} · ${pt.tokens.toLocaleString()} Tokens`
-                  : undefined
+                pt.month > 0 ? `${pt.date} · ${info.detail}` : undefined
               }
             >
-              <span
-                className={`trend-bar bar-lvl-${level}`}
-                style={{ height: `${pct}%` }}
-              />
+              <span className={barClass} style={{ height: `${pct}%` }} />
             </div>
           );
         })}
@@ -578,16 +782,19 @@ function TrendBand({
       <div className="trend-stat-right">
         <span className="section-label">近 1 天</span>
         <strong
-          className="trend-big-val"
-          title={
-            todayTokens != null
-              ? `${todayTokens.toLocaleString()} Tokens`
-              : undefined
-          }
+          className={rightWarn ? "trend-big-val val-warn" : "trend-big-val"}
+          title={todaySummary.detail}
         >
-          {formatCompactTokens(todayTokens)}
+          {todaySummary.compact}
         </strong>
-        <span className="section-sub">{todayLabel}</span>
+        <span className="section-sub" title={todaySummary.detail}>
+          {todaySummary.caveatShort ||
+            (todaySummary.kind === "zero"
+              ? "已核验为 0"
+              : todaySummary.kind === "empty"
+                ? "无记录"
+                : "实测值")}
+        </span>
       </div>
     </section>
   );
@@ -617,30 +824,105 @@ function ActivityHeatmap({
     () =>
       Math.max(
         0,
-        ...(stats?.heatmap ?? []).filter((d) => !d.is_future).map((d) => d.tokens),
+        ...(stats?.heatmap ?? [])
+          .filter((d) => !d.is_future && d.verified_steps > 0)
+          .map((d) => d.tokens),
       ),
     [stats],
   );
 
-  const weekTotals = useMemo(
+  const weekMeta = useMemo(
     () =>
-      weeks.map((col) =>
-        col.reduce((sum, d) => sum + (d.is_future ? 0 : d.tokens), 0),
-      ),
+      weeks.map((col) => {
+        const active = col.filter((d) => !d.is_future);
+        let tokens = 0;
+        let verifiedSteps = 0;
+        let incompleteSteps = 0;
+        let legacySteps = 0;
+        for (const d of active) {
+          if (d.verified_steps > 0) tokens += d.tokens;
+          verifiedSteps += d.verified_steps;
+          incompleteSteps += d.incomplete_steps;
+          legacySteps += d.legacy_steps;
+        }
+        return {
+          tokens,
+          verifiedSteps,
+          incompleteSteps,
+          legacySteps,
+          summary: describeActivity(
+            verifiedSteps > 0 ? tokens : null,
+            verifiedSteps,
+            incompleteSteps,
+            legacySteps,
+          ),
+        };
+      }),
     [weeks],
   );
-  const maxWeek = useMemo(() => Math.max(0, ...weekTotals), [weekTotals]);
+
+  const maxWeek = useMemo(
+    () =>
+      Math.max(
+        0,
+        ...weekMeta.map((w) => (w.verifiedSteps > 0 ? w.tokens : 0)),
+      ),
+    [weekMeta],
+  );
 
   const cumulativeSeries = useMemo(() => {
-    let running = stats?.heatmap_prior_tokens ?? 0;
-    return weeks.map((col) => {
+    let runningTokens = stats?.heatmap_prior_tokens ?? 0;
+    let runningVerified = (stats?.heatmap_prior_tokens ?? 0) > 0 ? 1 : 0;
+    let runningInc = 0;
+    let runningLeg = 0;
+    const extraInc = Math.max(
+      0,
+      (stats?.incomplete_steps_total ?? 0) -
+        weeks.reduce(
+          (acc, col) =>
+            acc + col.reduce((s, d) => s + (d.is_future ? 0 : d.incomplete_steps), 0),
+          0,
+        ),
+    );
+    const extraLeg = Math.max(
+      0,
+      (stats?.legacy_steps_total ?? 0) -
+        weeks.reduce(
+          (acc, col) =>
+            acc + col.reduce((s, d) => s + (d.is_future ? 0 : d.legacy_steps), 0),
+          0,
+        ),
+    );
+    runningInc += extraInc;
+    runningLeg += extraLeg;
+
+    return weeks.map((col, idx) => {
+      const wm = weekMeta[idx];
+      if (wm) {
+        runningTokens += wm.tokens;
+        runningVerified += wm.verifiedSteps;
+        runningInc += wm.incompleteSteps;
+        runningLeg += wm.legacySteps;
+      }
       const activeDays = col.filter((d) => !d.is_future);
-      for (const d of activeDays) running += d.tokens;
       const start = col[0]?.date ?? "";
-      const end = activeDays[activeDays.length - 1]?.date ?? col[col.length - 1]?.date ?? "";
-      return { start, end, total: running };
+      const end =
+        activeDays[activeDays.length - 1]?.date ??
+        col[col.length - 1]?.date ??
+        "";
+      return {
+        start,
+        end,
+        total: runningTokens,
+        summary: describeActivity(
+          runningVerified > 0 ? runningTokens : null,
+          runningVerified,
+          runningInc,
+          runningLeg,
+        ),
+      };
     });
-  }, [stats, weeks]);
+  }, [stats, weeks, weekMeta]);
 
   const monthMarkers = useMemo(() => {
     const labels: { col: number; label: string }[] = [];
@@ -663,7 +945,11 @@ function ActivityHeatmap({
       <div className="activity-header">
         <div className="activity-title-group">
           <span className="section-heading">Token 活动</span>
-          {hoverInfo && <span className="activity-hover-pill">{hoverInfo}</span>}
+          {hoverInfo && (
+            <span className="activity-hover-pill" title={hoverInfo}>
+              {hoverInfo}
+            </span>
+          )}
         </div>
         <div className="activity-tabs" role="tablist" aria-label="活动模式">
           {(
@@ -698,7 +984,7 @@ function ActivityHeatmap({
           {(() => {
             const n = cumulativeSeries.length;
             const maxCum = Math.max(
-              1,
+              0,
               ...cumulativeSeries.map((c) => c.total),
             );
             const minCum =
@@ -712,16 +998,19 @@ function ActivityHeatmap({
               const y =
                 maxCum === 0
                   ? h - padY
-                  : h - padY - ((c.total - minCum) / span) * (h - padY * 2);
+                  : maxCum === minCum
+                    ? h * 0.45
+                    : h - padY - ((c.total - minCum) / span) * (h - padY * 2);
               return { x, y, ...c };
             });
             const linePath = pts
-              .map((p, i) => `${i === 0 ? "M" : "L"}${p.x.toFixed(1)},${p.y.toFixed(1)}`)
+              .map(
+                (p, i) =>
+                  `${i === 0 ? "M" : "L"}${p.x.toFixed(1)},${p.y.toFixed(1)}`,
+              )
               .join(" ");
             const areaPath =
-              pts.length > 0
-                ? `${linePath} L${w},${h} L0,${h} Z`
-                : "";
+              pts.length > 0 ? `${linePath} L${w},${h} L0,${h} Z` : "";
             return (
               <svg
                 className="cumulative-svg"
@@ -732,17 +1021,23 @@ function ActivityHeatmap({
               >
                 <defs>
                   <linearGradient id="cumGrad" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stopColor="rgba(255,255,255,0.28)" />
-                    <stop offset="100%" stopColor="rgba(255,255,255,0.01)" />
+                    <stop offset="0%" className="cum-stop-start" />
+                    <stop offset="100%" className="cum-stop-end" />
                   </linearGradient>
                 </defs>
-                {areaPath && <path d={areaPath} fill="url(#cumGrad)" />}
+                {areaPath && (
+                  <path
+                    d={areaPath}
+                    className="cumulative-area"
+                    fill="url(#cumGrad)"
+                  />
+                )}
                 {linePath && (
                   <path
                     d={linePath}
+                    className="cumulative-line"
                     fill="none"
-                    stroke="rgba(255,255,255,0.88)"
-                    strokeWidth="2"
+                    strokeWidth="2.2"
                   />
                 )}
                 {pts.map((p, idx) => (
@@ -755,7 +1050,7 @@ function ActivityHeatmap({
                     fill="transparent"
                     onMouseEnter={() =>
                       setHoverInfo(
-                        `截至 ${formatShortDate(p.end)} · 累计 ${formatCompactTokens(p.total)}`,
+                        `截至 ${formatShortDate(p.end)} · 累计 ${p.summary.detail}`,
                       )
                     }
                   />
@@ -776,8 +1071,7 @@ function ActivityHeatmap({
             }}
           >
             {weeks.map((col, colIdx) => {
-              const weekTotal = weekTotals[colIdx] ?? 0;
-              const weekLvl = intensityLevel(weekTotal, maxWeek);
+              const wm = weekMeta[colIdx];
               const weekStart = col[0]?.date ?? "";
               const weekEnd =
                 col.filter((d) => !d.is_future).slice(-1)[0]?.date ??
@@ -791,31 +1085,45 @@ function ActivityHeatmap({
                   key={weekStart || colIdx}
                 >
                   {col.map((day) => {
-                    const lvl = day.is_future
-                      ? -1
-                      : mode === "weekly"
-                        ? weekLvl
-                        : intensityLevel(day.tokens, maxDay);
+                    if (day.is_future) {
+                      return <span key={day.date} className="hm-cell hm-future" />;
+                    }
+                    const daySummary = describeActivity(
+                      day.verified_steps > 0 ? day.tokens : null,
+                      day.verified_steps,
+                      day.incomplete_steps,
+                      day.legacy_steps,
+                    );
+                    const effSummary =
+                      mode === "weekly" && wm ? wm.summary : daySummary;
+                    let cellClass = "hm-cell hm-lvl-0";
+                    if (effSummary.kind === "verified") {
+                      const lvl =
+                        mode === "weekly" && wm
+                          ? intensityLevel(wm.tokens, maxWeek)
+                          : intensityLevel(day.tokens, maxDay);
+                      cellClass = `hm-cell hm-lvl-${lvl}`;
+                    } else if (effSummary.kind === "zero") {
+                      cellClass = "hm-cell hm-zero";
+                    } else if (
+                      effSummary.kind === "incomplete" ||
+                      effSummary.kind === "legacy"
+                    ) {
+                      cellClass = "hm-cell hm-caveat";
+                    }
+                    if (day.is_today) cellClass += " hm-today";
+
+                    const label =
+                      mode === "weekly" && wm
+                        ? `${formatShortDate(weekStart)}–${formatShortDate(weekEnd)} · ${wm.summary.detail}`
+                        : `${formatShortDate(day.date)} · ${daySummary.detail}`;
+
                     return (
                       <span
                         key={day.date}
-                        className={
-                          lvl < 0
-                            ? "hm-cell hm-future"
-                            : `hm-cell hm-lvl-${lvl}${day.is_today ? " hm-today" : ""}`
-                        }
-                        onMouseEnter={() => {
-                          if (day.is_future) return;
-                          if (mode === "weekly") {
-                            setHoverInfo(
-                              `${formatShortDate(weekStart)}–${formatShortDate(weekEnd)} · ${weekTotal.toLocaleString()} Tokens`,
-                            );
-                          } else {
-                            setHoverInfo(
-                              `${formatShortDate(day.date)} · ${day.tokens.toLocaleString()} Tokens`,
-                            );
-                          }
-                        }}
+                        className={cellClass}
+                        title={label}
+                        onMouseEnter={() => setHoverInfo(label)}
                       />
                     );
                   })}
@@ -848,9 +1156,8 @@ function App() {
   const [activeTab, setActiveTab] = useState<string>("overview");
   const [hasInitializedTab, setHasInitializedTab] = useState(false);
   const [activityMode, setActivityMode] = useState<ActivityMode>("daily");
-  const [selectedWindowByProvider, setSelectedWindowByProvider] = useState<
-    Record<string, number>
-  >({});
+  const [selectedWindowKeyByProvider, setSelectedWindowKeyByProvider] =
+    useState<Record<string, string>>({});
 
   const [pinned, setPinned] = useState(false);
   const [compact, setCompact] = useState(false);
@@ -869,17 +1176,24 @@ function App() {
   // Live collector maps (kept alive across tab switches & compact mode!)
   const [usageMap, setUsageMap] = useState<Record<string, Usage>>({});
   const [usageErrMap, setUsageErrMap] = useState<Record<string, string>>({});
-  const [usageStates, setUsageStates] = useState<Record<string, UsageReadState>>({});
+  const [usageStates, setUsageStates] = useState<
+    Record<string, UsageReadState>
+  >({});
   const [quotaMap, setQuotaMap] = useState<Record<string, QuotaState>>({});
-  const [stats, setStats] = useState<DashboardStats | null>(null);
+  const [statsByKey, setStatsByKey] = useState<Record<string, StatsEntry>>({});
   const [bridgeInfo, setBridgeInfo] = useState<BridgeInfo | null>(null);
   const [copiedKey, setCopiedKey] = useState("");
-  const [lastUpdatedSec, setLastUpdatedSec] = useState<number>(() =>
-    Math.floor(Date.now() / 1000),
-  );
   const [now, setNow] = useState(() => Math.floor(Date.now() / 1000));
 
   const quotaInFlightRef = useRef<Record<string, boolean>>({});
+  const quotaRetryAtRef = useRef<Record<string, number>>({});
+  const autoBackoffUntilRef = useRef<Record<string, number>>({});
+  const autoFailCountRef = useRef<Record<string, number>>({});
+  const providerEpochRef = useRef<Record<string, number>>({});
+  const enabledSetRef = useRef<Set<string>>(new Set());
+  const statsReqSeqRef = useRef<Record<string, number>>({});
+  const compactBusyRef = useRef(false);
+  const pinBusyRef = useRef(false);
   const copyTimerRef = useRef(0);
   const lastUsageSigRef = useRef("");
 
@@ -908,6 +1222,108 @@ function App() {
     };
   }, []);
 
+  // Reconcile per-provider state immediately whenever enabled set changes:
+  // clears live quota & monitoring state for disabled providers and invalidates any in-flight requests!
+  const applySettingsState = useCallback((next: Settings) => {
+    const prevEnabled = enabledSetRef.current;
+    const nextEnabled = new Set(next.enabled);
+    enabledSetRef.current = nextEnabled;
+
+    const disabledAgents = next.agents.filter((a) => !nextEnabled.has(a.id));
+    for (const a of next.agents) {
+      if (prevEnabled.has(a.id) !== nextEnabled.has(a.id)) {
+        providerEpochRef.current[a.id] =
+          (providerEpochRef.current[a.id] ?? 0) + 1;
+        if (!nextEnabled.has(a.id)) {
+          quotaInFlightRef.current[a.id] = false;
+          autoBackoffUntilRef.current[a.id] = 0;
+          autoFailCountRef.current[a.id] = 0;
+        }
+      }
+    }
+
+    if (disabledAgents.length > 0) {
+      const disabledIds = new Set(disabledAgents.map((a) => a.id));
+      const nonHistoryDisabledIds = new Set(
+        disabledAgents
+          .filter((a) => a.status !== "data" && a.status !== "history")
+          .map((a) => a.id),
+      );
+      setQuotaMap((prev) => {
+        let changed = false;
+        const copy = { ...prev };
+        for (const id of disabledIds) {
+          if (id in copy) {
+            delete copy[id];
+            changed = true;
+          }
+        }
+        return changed ? copy : prev;
+      });
+      setUsageStates((prev) => {
+        let changed = false;
+        const copy = { ...prev };
+        for (const id of disabledIds) {
+          if (id in copy) {
+            delete copy[id];
+            changed = true;
+          }
+        }
+        return changed ? copy : prev;
+      });
+      setUsageErrMap((prev) => {
+        let changed = false;
+        const copy = { ...prev };
+        for (const id of disabledIds) {
+          if (id in copy) {
+            delete copy[id];
+            changed = true;
+          }
+        }
+        return changed ? copy : prev;
+      });
+      setSelectedWindowKeyByProvider((prev) => {
+        let changed = false;
+        const copy = { ...prev };
+        for (const id of disabledIds) {
+          if (id in copy) {
+            delete copy[id];
+            changed = true;
+          }
+        }
+        return changed ? copy : prev;
+      });
+      if (nonHistoryDisabledIds.size > 0) {
+        for (const id of nonHistoryDisabledIds) {
+          statsReqSeqRef.current[id] = (statsReqSeqRef.current[id] ?? 0) + 1;
+        }
+        setUsageMap((prev) => {
+          let changed = false;
+          const copy = { ...prev };
+          for (const id of nonHistoryDisabledIds) {
+            if (id in copy) {
+              delete copy[id];
+              changed = true;
+            }
+          }
+          return changed ? copy : prev;
+        });
+        setStatsByKey((prev) => {
+          let changed = false;
+          const copy = { ...prev };
+          for (const id of nonHistoryDisabledIds) {
+            if (id in copy) {
+              delete copy[id];
+              changed = true;
+            }
+          }
+          return changed ? copy : prev;
+        });
+      }
+    }
+    setSettings(next);
+  }, []);
+
   const loadSettings = useCallback(
     async (rescan: boolean) => {
       setPending(rescan ? "rescan" : "initial");
@@ -927,7 +1343,7 @@ function App() {
               .map((a) => a.id),
           );
         }
-        setSettings(next);
+        applySettingsState(next);
         if (!rescan || pageView !== "settings") setDraft(next.enabled);
         if (!next.confirmed) setPageView("settings");
       } catch (e) {
@@ -936,13 +1352,18 @@ function App() {
         setPending("idle");
       }
     },
-    [pageView, settings],
+    [applySettingsState, pageView, settings],
   );
 
   useEffect(() => {
     void loadSettings(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  const enabledSet = useMemo(
+    () => new Set(settings?.enabled ?? []),
+    [settings],
+  );
 
   const found = useMemo(
     () =>
@@ -952,8 +1373,17 @@ function App() {
     [settings],
   );
 
+  const chosen = useMemo(
+    () => found.filter((a) => enabledSet.has(a.id)),
+    [found, enabledSet],
+  );
+
+  const missing = useMemo(
+    () => settings?.agents.filter((a) => !found.includes(a)) ?? [],
+    [settings, found],
+  );
+
   const orderedTabs = useMemo(() => {
-    const enabledSet = new Set(settings?.enabled ?? []);
     return [...found].sort((a, b) => {
       const rank = (x: Agent) => {
         const en = enabledSet.has(x.id);
@@ -966,9 +1396,9 @@ function App() {
       };
       return rank(a) - rank(b);
     });
-  }, [found, settings]);
+  }, [found, enabledSet]);
 
-  // Default to the first enabled installed platform (e.g. Codex) on launch, matching mockup.
+  // Default to the first enabled installed platform on launch.
   useEffect(() => {
     if (!settings?.confirmed || hasInitializedTab) return;
     const firstEnabled = orderedTabs.find((a) =>
@@ -996,21 +1426,23 @@ function App() {
   const enabledKey = (settings?.enabled ?? []).join(",");
   const confirmed = settings?.confirmed ?? false;
 
-  // Poll local usage for all enabled/history-backed platforms.
+  // Poll local usage for all enabled/history-backed platforms with epoch guard.
   const pollUsageAll = useCallback(async () => {
     if (!settings?.confirmed) return;
-    const enabledSet = new Set(settings.enabled);
     const targets = found.filter((a) => supportsLocalUsage(a.id));
 
     await Promise.all(
       targets.map(async (agent) => {
-        const isEnabled = enabledSet.has(agent.id);
+        const isEnabled = enabledSetRef.current.has(agent.id);
         const isDbHistory = agent.status === "history";
         const hasSavedHistory = agent.status === "data" || isDbHistory;
+        const reqEpoch = providerEpochRef.current[agent.id] ?? 0;
+
         if (!isEnabled || isDbHistory) {
           if (hasSavedHistory) {
             try {
               const u = await invoke<Usage>("saved_usage", { id: agent.id });
+              if ((providerEpochRef.current[agent.id] ?? 0) !== reqEpoch) return;
               setUsageMap((prev) => ({ ...prev, [agent.id]: u }));
               setUsageErrMap((prev) => {
                 if (!prev[agent.id]) return prev;
@@ -1019,13 +1451,21 @@ function App() {
                 return next;
               });
             } catch (e) {
+              if ((providerEpochRef.current[agent.id] ?? 0) !== reqEpoch) return;
               setUsageErrMap((prev) => ({ ...prev, [agent.id]: String(e) }));
             }
           }
           return;
         }
+
         try {
           const u = await invoke<Usage>("local_usage", { id: agent.id });
+          if (
+            !enabledSetRef.current.has(agent.id) ||
+            (providerEpochRef.current[agent.id] ?? 0) !== reqEpoch
+          ) {
+            return;
+          }
           setUsageMap((prev) => ({ ...prev, [agent.id]: u }));
           setUsageErrMap((prev) => {
             if (!prev[agent.id]) return prev;
@@ -1043,6 +1483,12 @@ function App() {
                   : "waiting",
           }));
         } catch (e) {
+          if (
+            !enabledSetRef.current.has(agent.id) ||
+            (providerEpochRef.current[agent.id] ?? 0) !== reqEpoch
+          ) {
+            return;
+          }
           setUsageErrMap((prev) => ({ ...prev, [agent.id]: String(e) }));
           setUsageStates((prev) => ({ ...prev, [agent.id]: "error" }));
         }
@@ -1073,57 +1519,135 @@ function App() {
     };
   }, [confirmed, enabledKey, pollUsageAll]);
 
-  const refreshProviderQuota = useCallback(async (id: string) => {
-    if (!supportsQuota(id)) return;
-    if (quotaInFlightRef.current[id]) return;
-    quotaInFlightRef.current[id] = true;
-    setQuotaMap((prev) => ({
-      ...prev,
-      [id]: {
-        quota: prev[id]?.quota ?? null,
-        fresh: prev[id]?.fresh ?? false,
-        busy: true,
-        err: "",
-        note: prev[id]?.note ?? "",
-        retryAt: prev[id]?.retryAt ?? 0,
-      },
-    }));
-    try {
-      const res = await invoke<QuotaRefreshResult>("refresh_provider_quota", {
-        id,
-      });
-      setQuotaMap((prev) => ({
-        ...prev,
-        [id]: {
-          quota: res.quota,
-          fresh: res.fresh,
-          busy: false,
-          err: "",
-          note: res.message ?? "",
-          retryAt: 0,
-        },
-      }));
-      setLastUpdatedSec(Math.floor(Date.now() / 1000));
-    } catch (err) {
-      const msg = String(err);
-      const retryAt = msg.includes("限流") ? Date.now() + 300000 : 0;
+  const refreshProviderQuota = useCallback(
+    async (id: string, trigger: "manual" | "auto" = "manual") => {
+      if (!supportsQuota(id)) return false;
+      if (!enabledSetRef.current.has(id)) return false;
+      const nowMs = Date.now();
+      const retryUntil = quotaRetryAtRef.current[id] ?? 0;
+      if (nowMs < retryUntil) {
+        return false;
+      }
+      if (trigger === "auto" && nowMs < (autoBackoffUntilRef.current[id] ?? 0)) {
+        return false;
+      }
+      if (quotaInFlightRef.current[id]) return false;
+
+      const reqEpoch = providerEpochRef.current[id] ?? 0;
+      quotaInFlightRef.current[id] = true;
       setQuotaMap((prev) => ({
         ...prev,
         [id]: {
           quota: prev[id]?.quota ?? null,
-          fresh: false,
-          busy: false,
-          err: msg,
+          fresh: prev[id]?.fresh ?? false,
+          busy: true,
+          err: "",
           note: prev[id]?.note ?? "",
-          retryAt,
+          retryAt: 0,
         },
       }));
-    } finally {
-      quotaInFlightRef.current[id] = false;
-    }
-  }, []);
+      try {
+        const res = await invoke<QuotaRefreshResult>("refresh_provider_quota", {
+          id,
+        });
+        if (
+          !enabledSetRef.current.has(id) ||
+          (providerEpochRef.current[id] ?? 0) !== reqEpoch
+        ) {
+          return false;
+        }
+        const errMsg = res.error ?? "";
+        if (errMsg) {
+          const isRateLimited =
+            errMsg.includes("限流") || errMsg.includes("429");
+          const baseSecs =
+            res.retry_after_secs ?? (isRateLimited ? 300 : 120);
+          const failures = (autoFailCountRef.current[id] ?? 0) + 1;
+          autoFailCountRef.current[id] = failures;
+          const backoffMs = Math.min(
+            30 * 60_000,
+            baseSecs * 1000 * Math.pow(2, Math.min(failures - 1, 4)),
+          );
+          autoBackoffUntilRef.current[id] = Date.now() + backoffMs;
+          const hardRetryAt = isRateLimited
+            ? Date.now() + baseSecs * 1000
+            : 0;
+          if (hardRetryAt > 0) {
+            quotaRetryAtRef.current[id] = hardRetryAt;
+          }
+          setQuotaMap((prev) => ({
+            ...prev,
+            [id]: {
+              quota: res.quota,
+              fresh: false,
+              busy: false,
+              err: errMsg,
+              note: res.message ?? "",
+              retryAt: hardRetryAt,
+            },
+          }));
+          return false;
+        }
+        quotaRetryAtRef.current[id] = 0;
+        autoBackoffUntilRef.current[id] = 0;
+        autoFailCountRef.current[id] = 0;
+        setQuotaMap((prev) => ({
+          ...prev,
+          [id]: {
+            quota: res.quota,
+            fresh: res.fresh,
+            busy: false,
+            err: "",
+            note: res.message ?? "",
+            retryAt: 0,
+          },
+        }));
+        return true;
+      } catch (err) {
+        if (
+          !enabledSetRef.current.has(id) ||
+          (providerEpochRef.current[id] ?? 0) !== reqEpoch
+        ) {
+          return false;
+        }
+        const msg = String(err);
+        const isRateLimited = msg.includes("限流") || msg.includes("429");
+        const failures = (autoFailCountRef.current[id] ?? 0) + 1;
+        autoFailCountRef.current[id] = failures;
+        const baseMs = isRateLimited ? 300_000 : 120_000;
+        const backoffMs = Math.min(
+          30 * 60_000,
+          baseMs * Math.pow(2, Math.min(failures - 1, 4)),
+        );
+        autoBackoffUntilRef.current[id] = Date.now() + backoffMs;
+        const retryAt = isRateLimited ? Date.now() + 300_000 : 0;
+        if (retryAt > 0) {
+          quotaRetryAtRef.current[id] = retryAt;
+        }
+        setQuotaMap((prev) => ({
+          ...prev,
+          [id]: {
+            quota: prev[id]?.quota ?? null,
+            fresh: false,
+            busy: false,
+            err: msg,
+            note: prev[id]?.note ?? "",
+            retryAt,
+          },
+        }));
+        return false;
+      } finally {
+        if ((providerEpochRef.current[id] ?? 0) === reqEpoch) {
+          quotaInFlightRef.current[id] = false;
+        }
+      }
+    },
+    [],
+  );
 
-  // Load cached quotas and poll enabled quota providers (Codex 5m, Antigravity 30s).
+  // Load cached quotas and poll enabled quota providers:
+  // - Live CLI providers (Codex, Antigravity with `agy`): 5 min interval + exponential failure backoff
+  // - Desktop-only Antigravity (local statusLine file): 30 sec check
   useEffect(() => {
     if (!confirmed || !settings) return;
     const enabledQuotaAgents = found.filter(
@@ -1134,28 +1658,45 @@ function App() {
     );
     const timers: number[] = [];
     for (const agent of enabledQuotaAgents) {
+      const reqEpoch = providerEpochRef.current[agent.id] ?? 0;
       void invoke<Quota | null>("last_provider_quota", { id: agent.id })
         .then((cached) => {
+          if (
+            !enabledSetRef.current.has(agent.id) ||
+            (providerEpochRef.current[agent.id] ?? 0) !== reqEpoch
+          ) {
+            return;
+          }
           setQuotaMap((prev) => ({
             ...prev,
             [agent.id]: {
               quota: cached,
               fresh: false,
               busy: prev[agent.id]?.busy ?? false,
-              err: "",
+              err: prev[agent.id]?.err ?? "",
               note: prev[agent.id]?.note ?? "",
-              retryAt: prev[agent.id]?.retryAt ?? 0,
+              retryAt:
+                quotaRetryAtRef.current[agent.id] ??
+                prev[agent.id]?.retryAt ??
+                0,
             },
           }));
         })
         .catch(() => {})
         .finally(() => {
-          void refreshProviderQuota(agent.id);
+          if (
+            enabledSetRef.current.has(agent.id) &&
+            (providerEpochRef.current[agent.id] ?? 0) === reqEpoch
+          ) {
+            void refreshProviderQuota(agent.id, "auto");
+          }
         });
-      const interval = agent.id === "codex" ? 300000 : 30000;
+      const usesLiveCli =
+        agent.id === "codex" || (agent.id === "antigravity" && Boolean(agent.binary));
+      const interval = usesLiveCli ? 300_000 : 30_000;
       timers.push(
         window.setInterval(() => {
-          void refreshProviderQuota(agent.id);
+          void refreshProviderQuota(agent.id, "auto");
         }, interval),
       );
     }
@@ -1183,25 +1724,62 @@ function App() {
     };
   }, [settings, found]);
 
-  // Dashboard stats query for current tab (overview => null, provider => id).
-  const fetchDashboardStats = useCallback(async () => {
-    if (!confirmed) return;
-    const providerArg = activeTab === "overview" ? null : activeTab;
-    try {
-      const data = await invoke<DashboardStats>("dashboard_stats", {
-        provider: providerArg,
-      });
-      setStats(data);
-    } catch {
-      // Non-fatal; keep previous stats
-    }
-  }, [confirmed, activeTab]);
+  // Per-tab sequence-guarded dashboard stats query so rapid tab switches & failures never leak stats!
+  const fetchDashboardStats = useCallback(
+    async (tabKey: string) => {
+      if (!confirmed) return;
+      if (tabKey !== "overview") {
+        const agent = found.find((a) => a.id === tabKey);
+        const isDisabledNonHistory =
+          agent != null &&
+          !enabledSetRef.current.has(tabKey) &&
+          agent.status !== "data" &&
+          agent.status !== "history";
+        if (isDisabledNonHistory) return;
+      }
+      const seq = (statsReqSeqRef.current[tabKey] ?? 0) + 1;
+      statsReqSeqRef.current[tabKey] = seq;
+      const providerArg = tabKey === "overview" ? null : tabKey;
+
+      setStatsByKey((prev) => ({
+        ...prev,
+        [tabKey]: {
+          data: prev[tabKey]?.data ?? null,
+          error: "",
+          loading: true,
+        },
+      }));
+
+      try {
+        const data = await invoke<DashboardStats>("dashboard_stats", {
+          provider: providerArg,
+        });
+        if (statsReqSeqRef.current[tabKey] !== seq) return;
+        const matchesTab =
+          tabKey === "overview"
+            ? data.provider == null
+            : data.provider === tabKey;
+        if (!matchesTab) return;
+        setStatsByKey((prev) => ({
+          ...prev,
+          [tabKey]: { data, error: "", loading: false },
+        }));
+      } catch (e) {
+        if (statsReqSeqRef.current[tabKey] !== seq) return;
+        setStatsByKey((prev) => ({
+          ...prev,
+          [tabKey]: { data: null, error: String(e), loading: false },
+        }));
+      }
+    },
+    [confirmed, found],
+  );
 
   useEffect(() => {
-    void fetchDashboardStats();
-  }, [fetchDashboardStats]);
+    void fetchDashboardStats(activeTab);
+  }, [activeTab, enabledKey, fetchDashboardStats]);
 
-  // Re-fetch dashboard stats whenever live usage numbers change!
+  // Re-fetch active tab dashboard stats whenever live usage numbers change.
   const usageSig = useMemo(
     () =>
       Object.entries(usageMap)
@@ -1214,10 +1792,9 @@ function App() {
   useEffect(() => {
     if (usageSig !== lastUsageSigRef.current) {
       lastUsageSigRef.current = usageSig;
-      setLastUpdatedSec(Math.floor(Date.now() / 1000));
-      void fetchDashboardStats();
+      void fetchDashboardStats(activeTab);
     }
-  }, [usageSig, fetchDashboardStats]);
+  }, [usageSig, activeTab, fetchDashboardStats]);
 
   const handleManualRefresh = useCallback(async () => {
     await pollUsageAll();
@@ -1225,15 +1802,16 @@ function App() {
       const enabledQuotaIds = (settings?.enabled ?? []).filter((id) =>
         supportsQuota(id),
       );
-      await Promise.all(enabledQuotaIds.map((id) => refreshProviderQuota(id)));
+      await Promise.all(
+        enabledQuotaIds.map((id) => refreshProviderQuota(id, "manual")),
+      );
     } else if (
       supportsQuota(activeTab) &&
-      settings?.enabled.includes(activeTab)
+      enabledSetRef.current.has(activeTab)
     ) {
-      await refreshProviderQuota(activeTab);
+      await refreshProviderQuota(activeTab, "manual");
     }
-    await fetchDashboardStats();
-    setLastUpdatedSec(Math.floor(Date.now() / 1000));
+    await fetchDashboardStats(activeTab);
   }, [
     activeTab,
     fetchDashboardStats,
@@ -1269,7 +1847,7 @@ function App() {
     setError("");
     try {
       const next = await invoke<Settings>("save_selection", { ids: draft });
-      setSettings(next);
+      applySettingsState(next);
       setPageView("dashboard");
       setNewIds([]);
     } catch (e) {
@@ -1288,7 +1866,7 @@ function App() {
         ? settings.enabled
         : [...settings.enabled, id];
       const next = await invoke<Settings>("save_selection", { ids: nextIds });
-      setSettings(next);
+      applySettingsState(next);
       setDraft(next.enabled);
     } catch (e) {
       setError(String(e));
@@ -1298,22 +1876,38 @@ function App() {
   }
 
   const togglePin = useCallback(async () => {
-    const next = !pinned;
-    setPinned(next);
+    if (pinBusyRef.current) return;
+    pinBusyRef.current = true;
+    const prev = pinned;
+    const next = !prev;
     try {
-      await invoke("set_always_on_top", { pinned: next });
-    } catch {
-      // Browser/mock mode ignores native window command
+      if (hasTauriRuntime()) {
+        await invoke("set_always_on_top", { pinned: next });
+      }
+      setPinned(next);
+    } catch (err) {
+      setPinned(prev);
+      setError(`切换置顶状态失败：${String(err)}`);
+    } finally {
+      pinBusyRef.current = false;
     }
   }, [pinned]);
 
   const toggleCompact = useCallback(async () => {
-    const next = !compact;
-    setCompact(next);
+    if (compactBusyRef.current) return;
+    compactBusyRef.current = true;
+    const prev = compact;
+    const next = !prev;
     try {
-      await invoke("set_compact_mode", { compact: next });
-    } catch {
-      // Browser/mock mode ignores native window command
+      if (hasTauriRuntime()) {
+        await invoke("set_compact_mode", { compact: next });
+      }
+      setCompact(next);
+    } catch (err) {
+      setCompact(prev);
+      setError(`切换迷你状态条失败：${String(err)}`);
+    } finally {
+      compactBusyRef.current = false;
     }
   }, [compact]);
 
@@ -1324,75 +1918,163 @@ function App() {
       if (target?.closest("button, a, input, summary, details, [role='tab']")) {
         return;
       }
-      void invoke("start_window_drag").catch(() => {});
+      if (hasTauriRuntime()) {
+        void invoke("start_window_drag").catch(() => {});
+      }
     },
     [],
   );
 
   const handleCloseWindow = useCallback(() => {
-    void invoke("close_window").catch(() => {});
+    if (hasTauriRuntime()) {
+      void invoke("close_window").catch(() => {});
+    }
   }, []);
 
-  const enabledSet = useMemo(
-    () => new Set(settings?.enabled ?? []),
-    [settings],
-  );
-  const chosen = useMemo(
-    () => found.filter((a) => enabledSet.has(a.id)),
-    [found, enabledSet],
-  );
-  const missing = useMemo(
-    () => settings?.agents.filter((a) => !found.includes(a)) ?? [],
-    [settings, found],
+  // ALL remaining derived memos MUST stay strictly ABOVE any early return (e.g. `if (compact)`).
+  const activeAgent = useMemo(
+    () =>
+      activeTab === "overview"
+        ? null
+        : orderedTabs.find((a) => a.id === activeTab) ?? null,
+    [activeTab, orderedTabs],
   );
 
-  // Pick headline provider/window for the collapsed mini pill!
+  const activeStatsEntry = statsByKey[activeTab] ?? null;
+  const activeStats = useMemo(() => {
+    const d = activeStatsEntry?.data ?? null;
+    if (!d) return null;
+    if (activeTab === "overview") return d.provider == null ? d : null;
+    return d.provider === activeTab ? d : null;
+  }, [activeStatsEntry, activeTab]);
+
+  const overviewTodaySummary = useMemo(() => {
+    if (activeTab === "overview" && activeStats) {
+      return describeActivity(
+        activeStats.tokens_1d,
+        activeStats.steps_1d,
+        activeStats.incomplete_steps_1d,
+        activeStats.legacy_steps_1d,
+      );
+    }
+    let sum = 0;
+    let verifiedSteps = 0;
+    let incompleteSteps = 0;
+    let legacySteps = 0;
+    for (const a of chosen) {
+      const u = usageMap[a.id];
+      if (!u) continue;
+      if (u.today != null && u.today_complete_steps > 0) {
+        sum += u.today;
+        verifiedSteps += u.today_complete_steps;
+      }
+      incompleteSteps += u.today_incomplete_steps;
+      legacySteps += u.today_legacy_steps;
+    }
+    return describeActivity(
+      verifiedSteps > 0 ? sum : null,
+      verifiedSteps,
+      incompleteSteps,
+      legacySteps,
+    );
+  }, [activeTab, activeStats, chosen, usageMap]);
+
+  // Mini pill ONLY targets enabled agents so disabled agents never leak into the mini pill.
   const pillTargetAgent = useMemo(() => {
     if (activeTab !== "overview") {
-      const foundTab = orderedTabs.find((a) => a.id === activeTab);
+      const foundTab = chosen.find((a) => a.id === activeTab);
       if (foundTab) return foundTab;
     }
     return (
-      orderedTabs.find((a) => quotaMap[a.id]?.quota?.windows?.length) ??
+      chosen.find(
+        (a) =>
+          a.status !== "history" &&
+          (quotaMap[a.id]?.quota?.windows?.length ?? 0) > 0,
+      ) ??
       chosen[0] ??
-      orderedTabs[0] ??
       null
     );
-  }, [activeTab, orderedTabs, quotaMap, chosen]);
+  }, [activeTab, chosen, quotaMap]);
 
   const pillSummary = useMemo(() => {
     if (!pillTargetAgent) {
       return {
-        tone: "healthy" as const,
+        tone: "muted" as QuotaTone,
         label: "Agent Use",
-        value: "就绪",
+        value: "未启用监控",
         sub: "",
       };
     }
-    const q = quotaMap[pillTargetAgent.id]?.quota;
+    const q =
+      enabledSet.has(pillTargetAgent.id) &&
+      pillTargetAgent.status !== "history"
+        ? quotaMap[pillTargetAgent.id]?.quota
+        : null;
     if (q && q.windows.length > 0) {
-      const idx =
-        selectedWindowByProvider[pillTargetAgent.id] ??
-        pickDefaultWindowIndex(q.windows);
-      const win = q.windows[idx] ?? q.windows[0];
-      const rem = windowRemainingPercent(win);
-      return {
-        tone: rem != null ? quotaTone(rem) : ("healthy" as const),
-        label: windowPillTitle(win),
-        value: rem != null ? `${formatPercent(rem)}%` : "—",
-        sub: win.reset != null ? formatResetPill(win.reset - now) : shortName(pillTargetAgent),
-      };
+      const win = resolveSelectedWindow(
+        q.windows,
+        selectedWindowKeyByProvider[pillTargetAgent.id],
+      );
+      if (win) {
+        const desc = describeWindowValue(win);
+        const sub = desc.isDisabled
+          ? "已停用"
+          : win.reset != null
+            ? formatResetPill(win.reset - now)
+            : desc.remPct === 100
+              ? "满额"
+              : shortName(pillTargetAgent);
+        return {
+          tone: desc.tone,
+          label: windowPillTitle(win),
+          value: desc.compactValue,
+          sub,
+        };
+      }
     }
     const u = usageMap[pillTargetAgent.id];
+    const todayInfo = u
+      ? describeActivity(
+          u.today,
+          u.today_complete_steps,
+          u.today_incomplete_steps,
+          u.today_legacy_steps,
+        )
+      : describeActivity(null, 0, 0, 0);
     return {
-      tone: "healthy" as const,
+      tone: "healthy" as QuotaTone,
       label: shortName(pillTargetAgent),
-      value: formatCompactTokens(u?.today),
+      value: todayInfo.compact,
       sub: "今日 Token",
     };
-  }, [pillTargetAgent, quotaMap, selectedWindowByProvider, usageMap, now]);
+  }, [
+    pillTargetAgent,
+    enabledSet,
+    quotaMap,
+    selectedWindowKeyByProvider,
+    usageMap,
+    now,
+  ]);
 
-  // Compact Mini Floating Pill Mode (matching bottom capsule in mockup!)
+  const localFooterLatestSec = useMemo(() => {
+    if (activeAgent) {
+      const enabled = enabledSet.has(activeAgent.id);
+      const isHist =
+        activeAgent.status === "data" || activeAgent.status === "history";
+      if (!enabled && !isHist) return null;
+      return usageMap[activeAgent.id]?.latest_at ?? null;
+    }
+    let maxAt: number | null = null;
+    for (const a of chosen) {
+      const at = usageMap[a.id]?.latest_at;
+      if (at != null && (maxAt == null || at > maxAt)) {
+        maxAt = at;
+      }
+    }
+    return maxAt;
+  }, [activeAgent, enabledSet, usageMap, chosen]);
+
+  // Compact Mini Floating Pill Mode (strictly AFTER all hooks!)
   if (compact) {
     return (
       <div className="compact-stage">
@@ -1403,10 +2085,15 @@ function App() {
           role="region"
           aria-label="迷你额度状态条"
         >
-          <span className={`mini-ring tone-${pillSummary.tone}`} aria-hidden="true" />
+          <span
+            className={`mini-ring tone-${pillSummary.tone}`}
+            aria-hidden="true"
+          />
           <span className="mini-label">{pillSummary.label}</span>
           <strong className="mini-value">{pillSummary.value}</strong>
-          {pillSummary.sub && <span className="mini-sub">{pillSummary.sub}</span>}
+          {pillSummary.sub && (
+            <span className="mini-sub">{pillSummary.sub}</span>
+          )}
           <button
             type="button"
             className="mini-expand-btn"
@@ -1421,52 +2108,60 @@ function App() {
     );
   }
 
-  const activeAgent =
-    activeTab === "overview"
-      ? null
-      : orderedTabs.find((a) => a.id === activeTab) ?? null;
-
-  const activeQuotaState = activeAgent ? quotaMap[activeAgent.id] : undefined;
-  const activeUsage = activeAgent ? usageMap[activeAgent.id] : undefined;
-  const activeUsageErr = activeAgent ? usageErrMap[activeAgent.id] ?? "" : "";
   const activeEnabled = activeAgent ? enabledSet.has(activeAgent.id) : false;
+  const activeQuotaState =
+    activeAgent && activeEnabled && activeAgent.status !== "history"
+      ? quotaMap[activeAgent.id]
+      : undefined;
+  const activeUsage =
+    activeAgent &&
+    (activeEnabled ||
+      activeAgent.status === "data" ||
+      activeAgent.status === "history")
+      ? usageMap[activeAgent.id]
+      : undefined;
+  const activeUsageErr =
+    activeAgent && activeEnabled ? usageErrMap[activeAgent.id] ?? "" : "";
+
+  const activeCooldownActive = Boolean(
+    activeQuotaState && activeQuotaState.retryAt > now * 1000,
+  );
+  const activeCooldownSec = activeQuotaState
+    ? Math.max(0, Math.ceil((activeQuotaState.retryAt - now * 1000) / 1000))
+    : 0;
 
   const anyQuotaBusy =
     activeTab === "overview"
-      ? Object.values(quotaMap).some((q) => q.busy)
+      ? chosen.some((a) => Boolean(quotaMap[a.id]?.busy))
       : Boolean(activeQuotaState?.busy);
 
-  // Compute live footer status
   const usageChosen = chosen.filter((a) => supportsLocalUsage(a.id));
   const hasErrorState = usageChosen.some((a) => usageStates[a.id] === "error");
   const hasPartialState = usageChosen.some(
     (a) => usageStates[a.id] === "partial",
   );
-  const hasActiveState = usageChosen.some((a) => usageStates[a.id] === "active");
+  const hasActiveState = usageChosen.some(
+    (a) => usageStates[a.id] === "active",
+  );
 
-  const overviewTodaySum = useMemo(() => {
-    let sum = 0;
-    let hasAny = false;
-    for (const a of found) {
-      const t = usageMap[a.id]?.today;
-      if (t != null) {
-        sum += t;
-        hasAny = true;
-      }
-    }
-    return hasAny ? sum : stats?.tokens_1d ?? null;
-  }, [found, usageMap, stats]);
+  const footerLocalText = hasErrorState
+    ? "本地采集读取失败"
+    : hasPartialState
+      ? localFooterLatestSec != null
+        ? `部分日志不可读 · 最近记录 ${formatDateTime(localFooterLatestSec)}`
+        : "部分日志不可读"
+      : localFooterLatestSec != null
+        ? `本地日志最近记录 ${formatDateTime(localFooterLatestSec)}`
+        : hasActiveState
+          ? "本地增量监听中"
+          : usageChosen.length > 0
+            ? "等待首次对话记录"
+            : "尚未启用监控平台";
 
-  const footerTimeSec = useMemo(() => {
-    const candidates: number[] = [lastUpdatedSec];
-    if (activeAgent) {
-      const q = quotaMap[activeAgent.id]?.quota;
-      if (q?.checked_at) candidates.push(q.checked_at);
-      const u = usageMap[activeAgent.id];
-      if (u?.latest_at) candidates.push(u.latest_at);
-    }
-    return Math.max(...candidates);
-  }, [activeAgent, quotaMap, usageMap, lastUpdatedSec]);
+  const refreshBtnTitle =
+    activeTab !== "overview" && activeCooldownActive && activeQuotaState
+      ? `额度查询冷却至 ${formatClockHMS(Math.ceil(activeQuotaState.retryAt / 1000))}，点击仅刷新本地用量`
+      : "刷新额度与本地用量";
 
   return (
     <div className="viewport-stage">
@@ -1545,7 +2240,7 @@ function App() {
           </div>
         </header>
 
-        {/* Row 2: Overview + Platform Selector Pills (shown on Dashboard) */}
+        {/* Row 2: Overview + Platform Selector Pills */}
         {pageView === "dashboard" && settings?.confirmed && (
           <nav className="provider-strip" aria-label="平台切换">
             <button
@@ -1590,13 +2285,21 @@ function App() {
           {error && (
             <div role="alert" className="obs-alert">
               <span>{error}</span>
-              {!settings && (
+              {!settings ? (
                 <button
                   type="button"
                   className="mini-action-btn"
                   onClick={() => void loadSettings(false)}
                 >
                   重试
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="mini-action-btn"
+                  onClick={() => setError("")}
+                >
+                  关闭
                 </button>
               )}
             </div>
@@ -1678,7 +2381,10 @@ function App() {
                               )
                             }
                           />
-                          <span className="obs-switch-track" aria-hidden="true" />
+                          <span
+                            className="obs-switch-track"
+                            aria-hidden="true"
+                          />
                         </span>
                       )}
                     </label>
@@ -1702,7 +2408,11 @@ function App() {
               {/* Appearance Selector */}
               <div className="settings-subblock">
                 <span className="section-label">外观主题</span>
-                <div className="activity-tabs" role="radiogroup" aria-label="外观主题">
+                <div
+                  className="activity-tabs"
+                  role="radiogroup"
+                  aria-label="外观主题"
+                >
                   {(
                     [
                       ["dark", "深色"],
@@ -1725,7 +2435,9 @@ function App() {
               {/* Antigravity CLI StatusLine Bridge Config */}
               {bridgeInfo && (
                 <details className="obs-details">
-                  <summary>Antigravity CLI statusLine 桥接配置（内置脚本）</summary>
+                  <summary>
+                    Antigravity CLI statusLine 桥接配置（内置脚本）
+                  </summary>
                   <div className="bridge-box">
                     <div className="bridge-btn-row">
                       <button
@@ -1754,7 +2466,9 @@ function App() {
                           : "复制已有脚本包装命令"}
                       </button>
                     </div>
-                    <pre className="bridge-pre">{bridgeInfo.settings_snippet}</pre>
+                    <pre className="bridge-pre">
+                      {bridgeInfo.settings_snippet}
+                    </pre>
                     <p className="bridge-note">
                       目标路径：<code>{bridgeInfo.snapshot_path}</code>
                       <br />
@@ -1808,194 +2522,339 @@ function App() {
                 </div>
               ) : activeTab === "overview" ? (
                 /* OVERVIEW TAB */
-                <div className="dashboard-body">
-                  <div className="provider-heading-row">
-                    <div className="provider-heading">
-                      <span className="overview-emblem" aria-hidden="true">
-                        <OverviewBarsIcon />
-                      </span>
-                      <h1>全部平台总览</h1>
-                    </div>
-                    <span className="tag-pill">
-                      已启用 {chosen.length} / 发现 {orderedTabs.length}
-                    </span>
-                  </div>
-
-                  <div className="hero-grid">
-                    <div className="hero-left">
-                      <div className="overview-quota-list">
-                        {orderedTabs.map((agent) => {
-                          const isEn = enabledSet.has(agent.id);
-                          const q = quotaMap[agent.id]?.quota;
-                          const u = usageMap[agent.id];
-                          const win = q?.windows?.length
-                            ? q.windows[pickDefaultWindowIndex(q.windows)]
-                            : null;
-                          const rem = win ? windowRemainingPercent(win) : null;
-                          const tone = rem != null ? quotaTone(rem) : "healthy";
-                          return (
-                            <button
-                              type="button"
-                              key={agent.id}
-                              className="overview-prov-row"
-                              onClick={() => setActiveTab(agent.id)}
-                            >
-                              <div className="overview-prov-top">
-                                <span className="overview-prov-name">
-                                  <ProviderBadge id={agent.id} size="xs" />
-                                  <strong>{shortName(agent)}</strong>
-                                  {!isEn && (
-                                    <span className="tag-pill">未启用</span>
-                                  )}
-                                </span>
-                                <span className="overview-prov-right">
-                                  {rem != null ? (
-                                    <>
-                                      <b className={`tone-text-${tone}`}>
-                                        {formatPercent(rem)}%
-                                      </b>
-                                      {win?.reset != null && (
-                                        <small>
-                                          {formatResetShort(win.reset - now)}
-                                        </small>
-                                      )}
-                                    </>
-                                  ) : (
-                                    <small>
-                                      今日 {formatCompactTokens(u?.today)}
-                                    </small>
-                                  )}
-                                </span>
-                              </div>
-                              {rem != null && (
-                                <div className="mini-progress-track">
-                                  <div
-                                    className={`mini-progress-fill tone-${tone}`}
-                                    style={{ width: `${rem}%` }}
-                                  />
-                                </div>
-                              )}
-                            </button>
-                          );
-                        })}
-                      </div>
-
-                      <div className="token-kpi-row">
-                        <div className="token-kpi">
-                          <span className="section-label">近 1 天 Tokens</span>
-                          <strong
-                            title={
-                              overviewTodaySum != null
-                                ? `${overviewTodaySum.toLocaleString()} Tokens`
-                                : undefined
-                            }
-                          >
-                            {formatCompactTokens(overviewTodaySum)}
-                          </strong>
-                        </div>
-                        <div className="token-kpi">
-                          <span className="section-label">30 天 Tokens</span>
-                          <strong
-                            title={
-                              stats?.tokens_30d != null
-                                ? `${stats.tokens_30d.toLocaleString()} Tokens`
-                                : undefined
-                            }
-                          >
-                            {formatCompactTokens(stats?.tokens_30d)}
-                          </strong>
-                        </div>
-                        <div className="token-kpi">
-                          <span className="section-label">累计 Tokens</span>
-                          <strong
-                            title={
-                              stats?.tokens_total != null
-                                ? `${stats.tokens_total.toLocaleString()} Tokens`
-                                : undefined
-                            }
-                          >
-                            {formatCompactTokens(stats?.tokens_total)}
-                          </strong>
-                        </div>
-                      </div>
-                    </div>
-
-                    <aside className="account-card">
-                      <div>
-                        <span className="section-label">工作区</span>
-                        <div className="account-plan">本机监控</div>
-                        <div className="account-email">
-                          {hasErrorState
-                            ? "部分日志读取异常"
-                            : hasPartialState
-                              ? "部分日志权限受限"
-                              : hasActiveState
-                                ? "本地实时增量监听中"
-                                : "等待新的对话记录"}
-                        </div>
-                      </div>
-                      <div className="account-mid-row">
-                        <span className="section-label">今日步数</span>
-                        <strong>
-                          {stats ? stats.steps_1d.toLocaleString() : "—"}
-                        </strong>
-                      </div>
-                      <div className="account-bottom-row">
-                        <span className="silver-chip">
-                          <OverviewBarsIcon />
-                        </span>
-                        <div className="account-reset-col">
-                          <span className="section-label">累计步数</span>
-                          <strong>
-                            {stats
-                              ? formatCompactTokens(stats.steps_total)
-                              : "—"}
-                          </strong>
-                        </div>
-                      </div>
-                    </aside>
-                  </div>
-
-                  <TrendBand
-                    stats={stats}
-                    todayOverride={overviewTodaySum}
-                    todayLabel="今日实测"
-                  />
-                  <ActivityHeatmap
-                    stats={stats}
-                    mode={activityMode}
-                    onModeChange={setActivityMode}
-                  />
-                </div>
-              ) : activeAgent ? (
-                /* SINGLE PROVIDER TAB (Exact Reference Mockup Structure) */
                 (() => {
-                  const q = activeQuotaState?.quota ?? null;
-                  const windows = q?.windows ?? [];
-                  const winIdx =
-                    selectedWindowByProvider[activeAgent.id] ??
-                    pickDefaultWindowIndex(windows);
-                  const activeWin = windows[winIdx] ?? windows[0] ?? null;
-                  const remPct = activeWin
-                    ? windowRemainingPercent(activeWin)
-                    : null;
-                  const usedPct =
-                    remPct != null ? Math.max(0, Math.min(100, 100 - remPct)) : null;
-                  const tone = remPct != null ? quotaTone(remPct) : "healthy";
-                  const todayVal =
-                    activeUsage?.today ?? stats?.tokens_1d ?? null;
-                  const todayIncomplete =
-                    todayVal == null &&
-                    ((activeUsage?.today_incomplete_steps ?? 0) > 0 ||
-                      (stats?.incomplete_steps_1d ?? 0) > 0);
-                  const todayLegacy =
-                    todayVal == null &&
-                    !todayIncomplete &&
-                    ((activeUsage?.today_legacy_steps ?? 0) > 0 ||
-                      (stats?.legacy_steps_1d ?? 0) > 0);
+                  const ov30Inc = (activeStats?.daily_30d ?? []).reduce(
+                    (s, p) => s + p.incomplete_steps,
+                    0,
+                  );
+                  const ov30Leg = (activeStats?.daily_30d ?? []).reduce(
+                    (s, p) => s + p.legacy_steps,
+                    0,
+                  );
+                  const ov30Info = describeActivity(
+                    activeStats?.tokens_30d ?? null,
+                    activeStats?.steps_30d ?? 0,
+                    ov30Inc,
+                    ov30Leg,
+                  );
+                  const ovTotalInfo = describeActivity(
+                    activeStats?.tokens_total ?? null,
+                    activeStats?.steps_total ?? 0,
+                    activeStats?.incomplete_steps_total ?? 0,
+                    activeStats?.legacy_steps_total ?? 0,
+                  );
+                  return (
+                    <div className="dashboard-body" data-tab="overview">
+                      <div className="provider-heading-row">
+                        <div className="provider-heading">
+                          <span className="overview-emblem" aria-hidden="true">
+                            <OverviewBarsIcon />
+                          </span>
+                          <h1>全部平台总览</h1>
+                        </div>
+                        <span className="tag-pill">
+                          已启用 {chosen.length} / 发现 {orderedTabs.length}
+                        </span>
+                      </div>
+
+                      {activeStatsEntry?.error && (
+                        <div role="alert" className="obs-alert">
+                          <span>统计读取失败：{activeStatsEntry.error}</span>
+                        </div>
+                      )}
+
+                      <div className="hero-grid">
+                        <div className="hero-left">
+                          <div className="overview-quota-list">
+                            {orderedTabs.map((agent) => {
+                              const isEn = enabledSet.has(agent.id);
+                              const qs =
+                                isEn && agent.status !== "history"
+                                  ? quotaMap[agent.id]
+                                  : undefined;
+                              const q = qs?.quota ?? null;
+                              const u =
+                                isEn ||
+                                agent.status === "data" ||
+                                agent.status === "history"
+                                  ? usageMap[agent.id]
+                                  : undefined;
+                              const win =
+                                q && q.windows.length > 0
+                                  ? resolveSelectedWindow(
+                                      q.windows,
+                                      selectedWindowKeyByProvider[agent.id],
+                                    )
+                                  : null;
+                              const desc = win
+                                ? describeWindowValue(win)
+                                : null;
+                              const inCooldown = Boolean(
+                                qs && qs.retryAt > now * 1000,
+                              );
+                              return (
+                                <button
+                                  type="button"
+                                  key={agent.id}
+                                  className="overview-prov-row"
+                                  onClick={() => setActiveTab(agent.id)}
+                                >
+                                  <div className="overview-prov-top">
+                                    <span className="overview-prov-name">
+                                      <ProviderBadge id={agent.id} size="xs" />
+                                      <strong>{shortName(agent)}</strong>
+                                      {!isEn && (
+                                        <span className="tag-pill">未启用</span>
+                                      )}
+                                      {desc?.isDisabled && (
+                                        <span className="tag-pill tag-disabled">
+                                          已停用
+                                        </span>
+                                      )}
+                                      {inCooldown && qs && (
+                                        <span className="tag-pill tag-warn">
+                                          冷却至{" "}
+                                          {formatClockHMS(
+                                            Math.ceil(qs.retryAt / 1000),
+                                          )}
+                                        </span>
+                                      )}
+                                    </span>
+                                    <span className="overview-prov-right">
+                                      {win && desc ? (
+                                        <>
+                                          <b className={`tone-text-${desc.tone}`}>
+                                            {desc.compactValue}
+                                          </b>
+                                          <small>
+                                            {win.reset != null
+                                              ? formatResetShort(
+                                                  win.reset - now,
+                                                )
+                                              : windowPillTitle(win)}
+                                          </small>
+                                        </>
+                                      ) : isEn ? (
+                                        <small>
+                                          今日{" "}
+                                          {
+                                            describeActivity(
+                                              u?.today ?? null,
+                                              u?.today_complete_steps ?? 0,
+                                              u?.today_incomplete_steps ?? 0,
+                                              u?.today_legacy_steps ?? 0,
+                                            ).compact
+                                          }
+                                        </small>
+                                      ) : (
+                                        <small>{statusText(agent)}</small>
+                                      )}
+                                    </span>
+                                  </div>
+                                  {desc && desc.hasProgressBar && (
+                                    <div className="mini-progress-track">
+                                      <div
+                                        className={`mini-progress-fill tone-${desc.tone}`}
+                                        style={{ width: `${desc.remPct}%` }}
+                                      />
+                                    </div>
+                                  )}
+                                </button>
+                              );
+                            })}
+                          </div>
+
+                          <div className="token-kpi-row">
+                            <div className="token-kpi">
+                              <span className="section-label">
+                                近 1 天 Tokens
+                              </span>
+                              <strong title={overviewTodaySummary.detail}>
+                                {overviewTodaySummary.compact}
+                              </strong>
+                            </div>
+                            <div className="token-kpi">
+                              <span className="section-label">
+                                30 天 Tokens
+                              </span>
+                              <strong title={ov30Info.detail}>
+                                {ov30Info.compact}
+                              </strong>
+                            </div>
+                            <div className="token-kpi">
+                              <span className="section-label">累计 Tokens</span>
+                              <strong title={ovTotalInfo.detail}>
+                                {ovTotalInfo.compact}
+                              </strong>
+                            </div>
+                          </div>
+                        </div>
+
+                        <aside className="account-card">
+                          <div>
+                            <span className="section-label">工作区</span>
+                            <div className="account-plan">本机监控</div>
+                            <div className="account-email">
+                              {hasErrorState
+                                ? "部分日志读取异常"
+                                : hasPartialState
+                                  ? "部分日志权限受限"
+                                  : hasActiveState
+                                    ? "本地实时增量监听中"
+                                    : usageChosen.length > 0
+                                      ? "等待新的对话记录"
+                                      : "尚未启用监控平台"}
+                            </div>
+                          </div>
+                          <div className="account-mid-row">
+                            <span className="section-label">今日步数</span>
+                            <strong>
+                              {activeStats
+                                ? activeStats.steps_1d.toLocaleString()
+                                : "—"}
+                            </strong>
+                          </div>
+                          <div className="account-bottom-row">
+                            <span className="silver-chip">
+                              <OverviewBarsIcon />
+                            </span>
+                            <div className="account-reset-col">
+                              <span className="section-label">累计步数</span>
+                              <strong>
+                                {activeStats
+                                  ? formatCompactTokens(activeStats.steps_total)
+                                  : "—"}
+                              </strong>
+                            </div>
+                          </div>
+                        </aside>
+                      </div>
+
+                      <TrendBand
+                        stats={activeStats}
+                        todaySummary={overviewTodaySummary}
+                      />
+                      <ActivityHeatmap
+                        stats={activeStats}
+                        mode={activityMode}
+                        onModeChange={setActivityMode}
+                      />
+                    </div>
+                  );
+                })()
+              ) : activeAgent ? (
+                /* SINGLE PROVIDER TAB */
+                (() => {
                   const isHistoryOnly =
                     activeAgent.status === "data" ||
                     activeAgent.status === "history";
+                  const isDisabledInstalled = !activeEnabled && !isHistoryOnly;
+
+                  // When disabled (non-history), clear & hide all active monitoring/quota data
+                  // while keeping history accessible via the history button.
+                  if (isDisabledInstalled) {
+                    return (
+                      <div
+                        className="dashboard-body"
+                        data-provider={activeAgent.id}
+                        data-disabled="true"
+                      >
+                        <div className="provider-heading-row">
+                          <div className="provider-heading">
+                            <ProviderBadge id={activeAgent.id} size="md" />
+                            <h1>{shortName(activeAgent)}</h1>
+                            <span className="tag-pill">未启用</span>
+                          </div>
+                          <div className="provider-heading-right">
+                            <button
+                              type="button"
+                              className="mini-action-btn"
+                              onClick={() => {
+                                setHistoryProvider(activeAgent.id);
+                                setPageView("history");
+                              }}
+                            >
+                              查看历史明细
+                            </button>
+                            <button
+                              type="button"
+                              className="primary-pill-btn btn-compact"
+                              disabled={enablingId === activeAgent.id}
+                              onClick={() =>
+                                void enableProvider(activeAgent.id)
+                              }
+                            >
+                              {enablingId === activeAgent.id
+                                ? "启用中…"
+                                : "启用监控"}
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="disabled-card-panel">
+                          <p className="quota-placeholder-copy">
+                            已停用 {activeAgent.name}{" "}
+                            的实时采集与额度查询，当前卡片不再展示监控快照。点击上方「启用监控」可重新恢复实时统计，或点击「查看历史明细」查看历史用量记录。
+                          </p>
+                        </div>
+                      </div>
+                    );
+                  }
+
+                  const q = activeQuotaState?.quota ?? null;
+                  const windows = q?.windows ?? [];
+                  const activeWin = resolveSelectedWindow(
+                    windows,
+                    selectedWindowKeyByProvider[activeAgent.id],
+                  );
+                  const activeWinKey = activeWin
+                    ? windowStableKey(activeWin)
+                    : "";
+                  const winDesc = activeWin
+                    ? describeWindowValue(activeWin)
+                    : null;
+
+                  const isLocalSnapshot =
+                    q != null &&
+                    (q.source_kind === "local_snapshot" ||
+                      (activeAgent.id === "antigravity" &&
+                        q.source_kind !== "live_query"));
+
+                  const todaySummary = activeUsage
+                    ? describeActivity(
+                        activeUsage.today,
+                        activeUsage.today_complete_steps,
+                        activeUsage.today_incomplete_steps,
+                        activeUsage.today_legacy_steps,
+                      )
+                    : describeActivity(
+                        activeStats?.tokens_1d ?? null,
+                        activeStats?.steps_1d ?? 0,
+                        activeStats?.incomplete_steps_1d ?? 0,
+                        activeStats?.legacy_steps_1d ?? 0,
+                      );
+
+                  const prov30Inc = (activeStats?.daily_30d ?? []).reduce(
+                    (s, p) => s + p.incomplete_steps,
+                    0,
+                  );
+                  const prov30Leg = (activeStats?.daily_30d ?? []).reduce(
+                    (s, p) => s + p.legacy_steps,
+                    0,
+                  );
+                  const summary30 = describeActivity(
+                    activeStats?.tokens_30d ?? null,
+                    activeStats?.steps_30d ?? 0,
+                    prov30Inc,
+                    prov30Leg,
+                  );
+                  const summaryTotal = describeActivity(
+                    activeStats?.tokens_total ?? null,
+                    activeStats?.steps_total ?? 0,
+                    activeStats?.incomplete_steps_total ?? 0,
+                    activeStats?.legacy_steps_total ?? 0,
+                  );
+
                   const latestTooltip = activeUsage?.latest_parts
                     ? formatParts(activeUsage.latest_parts)
                     : undefined;
@@ -2013,18 +2872,21 @@ function App() {
                           <h1>{shortName(activeAgent)}</h1>
                         </div>
                         <div className="provider-heading-right">
-                          {!activeEnabled && activeAgent.status !== "history" && (
-                            <button
-                              type="button"
-                              className="mini-action-btn"
-                              disabled={enablingId === activeAgent.id}
-                              onClick={() => void enableProvider(activeAgent.id)}
-                            >
-                              {enablingId === activeAgent.id
-                                ? "启用中…"
-                                : "启用监控"}
-                            </button>
-                          )}
+                          {!activeEnabled &&
+                            activeAgent.status !== "history" && (
+                              <button
+                                type="button"
+                                className="mini-action-btn"
+                                disabled={enablingId === activeAgent.id}
+                                onClick={() =>
+                                  void enableProvider(activeAgent.id)
+                                }
+                              >
+                                {enablingId === activeAgent.id
+                                  ? "启用中…"
+                                  : "启用离线采集"}
+                              </button>
+                            )}
                           {isHistoryOnly && (
                             <span className="tag-pill">
                               {statusText(activeAgent)}
@@ -2038,13 +2900,20 @@ function App() {
                         <div className="hero-left">
                           {/* Quota Window Header */}
                           <div className="quota-head-row">
-                            <span className="quota-win-title">
-                              {activeWin
-                                ? windowTitle(activeWin)
-                                : supportsQuota(activeAgent.id)
-                                  ? "账号额度"
-                                  : "本地 Token 用量"}
-                            </span>
+                            <div className="quota-title-inline">
+                              <span className="quota-win-title">
+                                {activeWin
+                                  ? windowTitle(activeWin)
+                                  : supportsQuota(activeAgent.id)
+                                    ? "账号额度"
+                                    : "本地 Token 用量"}
+                              </span>
+                              {winDesc?.isDisabled && (
+                                <span className="tag-pill tag-disabled">
+                                  已停用
+                                </span>
+                              )}
+                            </div>
                             <span
                               className="quota-reset-text"
                               title={
@@ -2058,112 +2927,132 @@ function App() {
                                 : activeQuotaState?.busy
                                   ? "查询中…"
                                   : activeWin
-                                    ? remPct === 100
-                                      ? "满额 · 未开始计时"
-                                      : "重置时间未知"
+                                    ? winDesc?.isDisabled
+                                      ? "额度池已停用"
+                                      : winDesc?.remPct === 100
+                                        ? "满额 · 未开始计时"
+                                        : "重置时间未知"
                                     : ""}
                             </span>
                           </div>
 
-                          {/* Huge Percentage Row + Progress Bar */}
-                          {activeWin ? (
+                          {/* Huge Value Row + Conditional Progress Bar */}
+                          {activeWin && winDesc ? (
                             <>
                               <div className="quota-percent-row">
                                 <div className="quota-big-left">
-                                  <strong className="quota-big-num">
-                                    {remPct != null
-                                      ? `${formatPercent(remPct)}%`
-                                      : activeWin.remaining_amount != null
-                                        ? activeWin.remaining_amount.toLocaleString()
-                                        : "—"}
+                                  <strong
+                                    className={
+                                      winDesc.isDisabled
+                                        ? "quota-big-num is-muted"
+                                        : "quota-big-num"
+                                    }
+                                  >
+                                    {winDesc.heroPrimary}
                                   </strong>
-                                  <span className="quota-big-unit">
-                                    {remPct != null
-                                      ? "剩余"
-                                      : activeWin.unit ?? "剩余"}
-                                  </span>
+                                  {winDesc.heroUnit && (
+                                    <span className="quota-big-unit">
+                                      {winDesc.heroUnit}
+                                    </span>
+                                  )}
                                 </div>
-                                {usedPct != null && (
+                                {winDesc.usedPct != null && (
                                   <span className="quota-used-text">
-                                    已用 {formatPercent(usedPct)}%
+                                    已用 {formatPercent(winDesc.usedPct)}%
                                   </span>
                                 )}
                               </div>
 
-                              <div
-                                className="neon-track"
-                                role="progressbar"
-                                aria-label={`${windowTitle(activeWin)}剩余额度`}
-                                aria-valuemin={0}
-                                aria-valuemax={100}
-                                aria-valuenow={remPct ?? 0}
-                              >
+                              {/* ONLY render percentage progress bar when source actually provides a percentage! */}
+                              {winDesc.hasProgressBar && (
                                 <div
-                                  className={`neon-fill tone-${tone}`}
-                                  style={{ width: `${remPct ?? 0}%` }}
-                                />
-                                {remPct != null && remPct < 99 && (
-                                  <span className="neon-end-dot" aria-hidden="true" />
-                                )}
-                              </div>
+                                  className="neon-track"
+                                  role="progressbar"
+                                  aria-label={`${windowTitle(activeWin)}剩余额度`}
+                                  aria-valuemin={0}
+                                  aria-valuemax={100}
+                                  aria-valuenow={winDesc.remPct ?? 0}
+                                >
+                                  <div
+                                    className={`neon-fill tone-${winDesc.tone}`}
+                                    style={{ width: `${winDesc.remPct ?? 0}%` }}
+                                  />
+                                  {winDesc.remPct != null &&
+                                    winDesc.remPct < 99 && (
+                                      <span
+                                        className="neon-end-dot"
+                                        aria-hidden="true"
+                                      />
+                                    )}
+                                </div>
+                              )}
 
                               {windows.length > 1 && (
-                                <div className="win-dots-row" role="tablist" aria-label="额度池切换">
+                                <div
+                                  className="win-dots-row"
+                                  role="tablist"
+                                  aria-label="额度池切换"
+                                >
                                   {windows
-                                    .map((w, idx) => ({ w, idx }))
+                                    .map((w) => ({
+                                      w,
+                                      key: windowStableKey(w),
+                                    }))
                                     .sort(
                                       (a, b) =>
                                         windowPriorityScore(b.w) -
                                         windowPriorityScore(a.w),
                                     )
-                                    .map(({ w, idx }) => {
-                                      const wRem = windowRemainingPercent(w);
+                                    .map(({ w, key }) => {
+                                      const d = describeWindowValue(w);
+                                      const selected = key === activeWinKey;
                                       return (
                                         <button
-                                          key={`${w.pool}-${idx}`}
+                                          key={key}
                                           type="button"
                                           role="tab"
-                                          aria-selected={idx === winIdx}
+                                          aria-selected={selected}
                                           className={
-                                            idx === winIdx
-                                              ? "win-chip active"
-                                              : "win-chip"
+                                            selected
+                                              ? d.isDisabled
+                                                ? "win-chip active is-disabled"
+                                                : "win-chip active"
+                                              : d.isDisabled
+                                                ? "win-chip is-disabled"
+                                                : "win-chip"
                                           }
-                                          title={
-                                            wRem != null
-                                              ? `${windowTitle(w)} (${w.pool}) · 剩余 ${formatPercent(wRem)}%`
-                                              : `${windowTitle(w)} (${w.pool})`
-                                          }
+                                          title={`${windowTitle(w)} (${w.pool}) · ${d.isDisabled ? "已停用" : d.compactValue}`}
                                           onClick={() =>
-                                            setSelectedWindowByProvider(
+                                            setSelectedWindowKeyByProvider(
                                               (prev) => ({
                                                 ...prev,
-                                                [activeAgent.id]: idx,
+                                                [activeAgent.id]: key,
                                               }),
                                             )
                                           }
                                         >
                                           <span>{windowPillTitle(w)}</span>
-                                          {wRem != null && (
-                                            <span className="win-chip-pct">
-                                              {formatPercent(wRem)}%
-                                            </span>
-                                          )}
+                                          <span className="win-chip-pct">
+                                            {d.isDisabled
+                                              ? "已停用"
+                                              : d.compactValue}
+                                          </span>
                                         </button>
                                       );
                                     })}
                                 </div>
                               )}
 
-                              {activeWin.models && activeWin.models.length > 0 && (
-                                <div className="inline-model-tags">
-                                  {activeWin.models.slice(0, 4).map((m) => (
-                                    <span className="tag-pill" key={m}>
-                                      {m}
-                                    </span>
-                                  ))}
-                                </div>
-                              )}
+                              {activeWin.models &&
+                                activeWin.models.length > 0 && (
+                                  <div className="inline-model-tags">
+                                    {activeWin.models.slice(0, 4).map((m) => (
+                                      <span className="tag-pill" key={m}>
+                                        {m}
+                                      </span>
+                                    ))}
+                                  </div>
+                                )}
                             </>
                           ) : (
                             <div className="quota-placeholder-box">
@@ -2172,17 +3061,15 @@ function App() {
                                   ? activeQuotaState.err
                                   : activeQuotaState?.note
                                     ? activeQuotaState.note
-                                    : !activeEnabled
-                                      ? `未启用 ${activeAgent.name} 监控，点击右上角「启用监控」开始采集。`
-                                      : activeAgent.id === "antigravity"
-                                        ? "桌面版配额可在 Antigravity 设置 → Models 查看；CLI 用户可在右下角 ⚙ 中复制 statusLine 桥接配置。"
-                                        : activeAgent.id === "claude"
-                                          ? "Claude Code 使用本机日志统计 Token（无在线额度接口）。"
-                                          : supportsQuota(activeAgent.id)
-                                            ? activeQuotaState?.busy
-                                              ? "正在查询额度…"
-                                              : "暂无已确认的额度快照"
-                                            : "该平台用量与限额来源待验证"}
+                                    : activeAgent.id === "antigravity"
+                                      ? "桌面版配额可在 Antigravity 设置 → Models 查看；CLI 用户可在右下角 ⚙ 中复制 statusLine 桥接配置。"
+                                      : activeAgent.id === "claude"
+                                        ? "Claude Code 使用本机日志统计 Token（无在线额度接口）。"
+                                        : supportsQuota(activeAgent.id)
+                                          ? activeQuotaState?.busy
+                                            ? "正在查询额度…"
+                                            : "暂无已确认的额度快照"
+                                          : "该平台用量与限额来源待验证"}
                               </p>
                               {activeAgent.id === "antigravity" &&
                                 bridgeInfo && (
@@ -2197,52 +3084,112 @@ function App() {
                             </div>
                           )}
 
-                          {activeQuotaState?.err && activeWin && (
-                            <p className="inline-warn">{activeQuotaState.err}</p>
+                          {/* Explicit Quota Source & Timestamp Line (live vs fallback clearly separated!) */}
+                          {q && (
+                            <div
+                              className="quota-provenance"
+                              data-quota-checked-at={q.checked_at}
+                              data-quota-source={q.source || ""}
+                              data-quota-fresh={
+                                !isLocalSnapshot && activeQuotaState?.fresh
+                                  ? "true"
+                                  : "false"
+                              }
+                            >
+                              <span
+                                className={
+                                  !isLocalSnapshot && activeQuotaState?.fresh
+                                    ? "status-dot dot-live"
+                                    : "status-dot dot-warn"
+                                }
+                                aria-hidden="true"
+                              />
+                              <span>
+                                {!isLocalSnapshot && activeQuotaState?.fresh
+                                  ? `${q.source || "官方 CLI"} · 最近成功查询时间 ${formatDateTime(q.checked_at)}`
+                                  : activeQuotaState?.err
+                                    ? `上次额度 · ${q.source ? `${q.source} · ` : ""}原采集时间 ${formatDateTime(q.checked_at)}`
+                                    : isLocalSnapshot
+                                      ? `上次额度 · ${q.source ? `${q.source} · ` : ""}快照采集时间 ${formatDateTime(q.checked_at)}`
+                                      : `上次额度 · ${q.source ? `${q.source} · ` : ""}原查询时间 ${formatDateTime(q.checked_at)}`}
+                              </span>
+                            </div>
                           )}
+
+                          {activeQuotaState?.note &&
+                            !activeQuotaState?.err &&
+                            activeWin && (
+                              <p className="quota-note-line">
+                                {activeQuotaState.note}
+                              </p>
+                            )}
+
+                          {activeCooldownActive && activeQuotaState && (
+                            <p className="inline-warn" role="status">
+                              额度查询受限流保护，可于{" "}
+                              {formatClockHMS(
+                                Math.ceil(activeQuotaState.retryAt / 1000),
+                              )}{" "}
+                              后重试（剩余{" "}
+                              {formatCooldownRemaining(activeCooldownSec)}
+                              ），本地 Token 采集不受影响
+                            </p>
+                          )}
+
+                          {activeQuotaState?.err &&
+                            !activeCooldownActive &&
+                            activeWin && (
+                              <p className="inline-warn" role="status">
+                                {activeQuotaState.err}
+                              </p>
+                            )}
 
                           {/* 3-Column Token KPIs (1d / 30d / All-Time) */}
                           <div className="token-kpi-row metrics">
                             <div className="token-kpi">
-                              <span className="section-label">近 1 天 Tokens</span>
+                              <span className="section-label">
+                                近 1 天 Tokens
+                              </span>
                               <strong
-                                title={
-                                  todayVal != null
-                                    ? `${todayVal.toLocaleString()} Tokens`
+                                className={
+                                  todaySummary.kind === "incomplete" ||
+                                  todaySummary.kind === "legacy"
+                                    ? "val-warn"
                                     : undefined
                                 }
+                                title={todaySummary.detail}
                               >
-                                {todayVal != null
-                                  ? formatCompactTokens(todayVal)
-                                  : todayIncomplete
-                                    ? "不完整"
-                                    : todayLegacy
-                                      ? "仅旧版"
-                                      : "—"}
+                                {todaySummary.compact}
                               </strong>
                             </div>
                             <div className="token-kpi">
-                              <span className="section-label">30 天 Tokens</span>
+                              <span className="section-label">
+                                30 天 Tokens
+                              </span>
                               <strong
-                                title={
-                                  stats?.tokens_30d != null
-                                    ? `${stats.tokens_30d.toLocaleString()} Tokens`
+                                className={
+                                  summary30.kind === "incomplete" ||
+                                  summary30.kind === "legacy"
+                                    ? "val-warn"
                                     : undefined
                                 }
+                                title={summary30.detail}
                               >
-                                {formatCompactTokens(stats?.tokens_30d)}
+                                {summary30.compact}
                               </strong>
                             </div>
                             <div className="token-kpi">
                               <span className="section-label">累计 Tokens</span>
                               <strong
-                                title={
-                                  stats?.tokens_total != null
-                                    ? `${stats.tokens_total.toLocaleString()} Tokens`
+                                className={
+                                  summaryTotal.kind === "incomplete" ||
+                                  summaryTotal.kind === "legacy"
+                                    ? "val-warn"
                                     : undefined
                                 }
+                                title={summaryTotal.detail}
                               >
-                                {formatCompactTokens(stats?.tokens_total)}
+                                {summaryTotal.compact}
                               </strong>
                             </div>
                           </div>
@@ -2255,31 +3202,38 @@ function App() {
                             <div className="account-plan">
                               {q?.plan
                                 ? formatPlanLabel(q.plan)
-                                : q?.account
+                                : q?.account && q.account !== "未提供账号"
                                   ? q.account
-                                  : !activeEnabled
-                                    ? "未启用"
+                                  : q?.source === "官方 CLI"
+                                    ? "官方 CLI"
                                     : activeAgent.id === "claude"
                                       ? "离线统计"
                                       : activeAgent.id === "antigravity"
                                         ? "本机桌面"
                                         : "—"}
                             </div>
-                            {q?.plan && q?.account && (
-                              <div
-                                className="account-email"
-                                title={q.account}
-                              >
+                            {q?.plan && q?.account && q.account !== "未提供账号" ? (
+                              <div className="account-email" title={q.account}>
                                 {q.account}
                               </div>
-                            )}
+                            ) : q?.account === "未提供账号" &&
+                              q.source === "官方 CLI" ? (
+                              <div className="account-email">
+                                实时额度 · 未返回账号归属
+                              </div>
+                            ) : null}
                           </div>
 
                           <div className="account-mid-row">
                             <span className="section-label">积分</span>
                             <strong>
                               {q?.ai_credits
-                                ? q.ai_credits.amount.toLocaleString()
+                                ? `${q.ai_credits.amount.toLocaleString()}${
+                                    q.ai_credits.unit &&
+                                    q.ai_credits.unit !== "Credits"
+                                      ? ` ${q.ai_credits.unit}`
+                                      : ""
+                                  }`
                                 : "—"}
                             </strong>
                           </div>
@@ -2296,11 +3250,15 @@ function App() {
                                   : "最近响应"}
                               </span>
                               <strong>
-                                {activeUsage?.latest != null
-                                  ? formatCompactTokens(activeUsage.latest)
-                                  : activeUsage?.today_complete_steps
-                                    ? `${activeUsage.today_complete_steps}次`
-                                    : "—"}
+                                {activeUsage?.latest_incomplete
+                                  ? "不完整"
+                                  : activeUsage?.latest_legacy
+                                    ? "仅旧版"
+                                    : activeUsage?.latest != null
+                                      ? formatCompactTokens(activeUsage.latest)
+                                      : activeUsage?.today_complete_steps
+                                        ? `${activeUsage.today_complete_steps}次`
+                                        : "—"}
                               </strong>
                             </div>
                           </div>
@@ -2313,23 +3271,21 @@ function App() {
                       {!activeUsageErr && activeUsage?.warning && (
                         <div className="obs-alert">{activeUsage.warning}</div>
                       )}
+                      {activeStatsEntry?.error && (
+                        <div role="alert" className="obs-alert">
+                          <span>统计读取失败：{activeStatsEntry.error}</span>
+                        </div>
+                      )}
 
                       {/* Middle Band: 30-day Token Trend Bar Chart */}
                       <TrendBand
-                        stats={stats}
-                        todayOverride={todayVal}
-                        todayLabel={
-                          todayIncomplete
-                            ? "部分缺失"
-                            : todayLegacy
-                              ? "旧版记录"
-                              : "实测值"
-                        }
+                        stats={activeStats}
+                        todaySummary={todaySummary}
                       />
 
                       {/* Bottom Band: Token Activity Heatmap */}
                       <ActivityHeatmap
-                        stats={stats}
+                        stats={activeStats}
                         mode={activityMode}
                         onModeChange={setActivityMode}
                       />
@@ -2341,7 +3297,7 @@ function App() {
           )}
         </div>
 
-        {/* Bottom Footer Bar */}
+        {/* Bottom Footer Bar (Local Usage Status only — independent of Quota Snapshot time!) */}
         <footer className="card-footer-bar">
           <div className="footer-status">
             <span
@@ -2356,7 +3312,7 @@ function App() {
               }
               aria-hidden="true"
             />
-            <span>更新于 {formatClockHM(footerTimeSec)}</span>
+            <span>{footerLocalText}</span>
           </div>
 
           <div className="footer-actions">
@@ -2365,8 +3321,8 @@ function App() {
               className="circle-btn"
               disabled={!settings?.confirmed || anyQuotaBusy}
               onClick={() => void handleManualRefresh()}
-              title="刷新额度与本地用量"
-              aria-label="刷新额度与本地用量"
+              title={refreshBtnTitle}
+              aria-label={refreshBtnTitle}
             >
               <RefreshIcon spinning={anyQuotaBusy} />
             </button>

@@ -262,6 +262,14 @@ impl Store {
         let db = self.connect()?;
         Ok(active_quota_account_key_conn(&db, provider)?.is_some())
     }
+    pub fn active_quota_account_key(&self, provider: &str) -> Result<Option<String>> {
+        let db = self.connect()?;
+        active_quota_account_key_conn(&db, provider)
+    }
+    pub fn active_quota_timestamp(&self, provider: &str) -> Result<Option<i64>> {
+        let db = self.connect()?;
+        active_quota_timestamp_conn(&db, provider)
+    }
     pub fn list_quota_snapshots(&self, provider: &str) -> Result<Vec<crate::quota::Quota>> {
         self.enabled_agent(provider)?;
         let db = self.connect()?;
@@ -305,6 +313,23 @@ impl Store {
         provider: &str,
         snapshot: &crate::quota::Quota,
     ) -> Result<(Option<crate::quota::Quota>, bool, Option<String>)> {
+        self.merge_quota(provider, snapshot, None)
+    }
+
+    pub(crate) fn merge_statusline(
+        &self,
+        snapshot: &crate::quota::Quota,
+        payload_without_timestamp: Option<&serde_json::Value>,
+    ) -> Result<(Option<crate::quota::Quota>, bool, Option<String>)> {
+        self.merge_quota("antigravity", snapshot, payload_without_timestamp)
+    }
+
+    fn merge_quota(
+        &self,
+        provider: &str,
+        snapshot: &crate::quota::Quota,
+        payload_without_timestamp: Option<&serde_json::Value>,
+    ) -> Result<(Option<crate::quota::Quota>, bool, Option<String>)> {
         self.enabled_agent(provider)?;
         let mut stored = snapshot.clone();
         stored.provider = provider.to_string();
@@ -323,13 +348,63 @@ impl Store {
         let mut db = self.connect()?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let active_key = active_quota_account_key_conn(&tx, provider)?;
+        let effective_active_key = match active_key.clone() {
+            Some(k) => Some(k),
+            None => latest_effective_quota_conn(&tx, provider, None)?
+                .map(|q| quota_snapshot_account_key(&q)),
+        };
+
+        if provider == "antigravity" && stored.source_kind == "local_snapshot" {
+            if let Some(other) = effective_active_key.as_deref().filter(|key| *key != account_key) {
+                if (!explicit_identity && quota_has_effective_data(&stored))
+                    || (explicit_identity && payload_without_timestamp.is_some())
+                {
+                    let cached = latest_effective_quota_conn(&tx, provider, Some(other))?;
+                    return Ok((cached, false, Some("本地快照无法确认账号切换，已保留当前账号额度".into())));
+                }
+            }
+            if explicit_identity && payload_without_timestamp.is_some() && !quota_has_effective_data(&stored) {
+                let cached = latest_effective_quota_conn(&tx, provider, effective_active_key.as_deref())?;
+                return Ok((cached, false, Some("本地快照暂无有效额度".into())));
+            }
+        }
+
+        // Guard BEFORE any DB write or active-account switch: a snapshot belonging to a
+        // different account must carry newer timestamp evidence than the current active
+        // account (equal timestamps are only accepted for live CLI queries in the same second).
+        if let Some(cur_active) = effective_active_key.as_deref() {
+            if cur_active != account_key && (explicit_identity || quota_has_effective_data(&stored))
+            {
+                let active_ts = active_quota_timestamp_conn(&tx, provider)?;
+                let is_newer_account_evidence = match active_ts {
+                    Some(cur_ts) => {
+                        if stored.source_kind == "live_query" {
+                            stored.checked_at >= cur_ts
+                        } else {
+                            stored.checked_at > cur_ts
+                        }
+                    }
+                    None => true,
+                };
+                if !is_newer_account_evidence {
+                    let active_cached =
+                        latest_effective_quota_conn(&tx, provider, Some(cur_active))?;
+                    return Ok((
+                        active_cached,
+                        false,
+                        Some("检测到更早时间的其他账号旧快照，已保留当前活跃账号快照".into()),
+                    ));
+                }
+            }
+        }
 
         // Check payload effectiveness BEFORE per-account insert/merge so `{}` never crowds out valid data,
         // while an explicit-identity empty payload switches active account and never leaks another account's quota.
         if !quota_has_effective_data(&stored) {
             if explicit_identity {
-                set_active_quota_account_key_tx(&tx, provider, &account_key)?;
-                if let Some(prev) = latest_effective_quota_tx(&tx, provider, Some(&account_key))? {
+                set_active_quota_account_key_tx(&tx, provider, &account_key, stored.checked_at)?;
+                if let Some(prev) = latest_effective_quota_conn(&tx, provider, Some(&account_key))?
+                {
                     tx.commit()?;
                     return Ok((
                         Some(prev),
@@ -341,8 +416,8 @@ impl Store {
                 return Ok((None, false, Some("该账号暂无有效额度快照".into())));
             }
             let prev = match active_key.as_deref() {
-                Some(k) => latest_effective_quota_tx(&tx, provider, Some(k))?,
-                None => latest_effective_quota_tx(&tx, provider, None)?,
+                Some(k) => latest_effective_quota_conn(&tx, provider, Some(k))?,
+                None => latest_effective_quota_conn(&tx, provider, None)?,
             };
             if let Some(prev) = prev {
                 tx.commit()?;
@@ -371,9 +446,45 @@ impl Store {
         if let Some(raw) = existing_raw {
             let existing = deserialize_stored_quota(provider, &raw)?;
             if quota_has_effective_data(&existing) {
+                if let Some(payload) = payload_without_timestamp {
+                    if existing.source_kind == "live_query" {
+                        return Ok((Some(existing), false, Some("已保留上次官方额度".into())));
+                    }
+                    // Resolve relative reset times against the old observation before comparing.
+                    // Rewriting the same file must not move either the quota time or its reset.
+                    let at_previous_time =
+                        crate::quota::parse_antigravity_statusline_value(payload, existing.checked_at)?;
+                    if at_previous_time == existing || serde_json::to_string(&at_previous_time)? == raw {
+                        return Ok((Some(existing), false, None));
+                    }
+                }
+                if existing.source_kind == "live_query"
+                    && stored.source_kind != "live_query"
+                    && stored.checked_at <= existing.checked_at
+                {
+                    if explicit_identity {
+                        set_active_quota_account_key_tx(
+                            &tx,
+                            provider,
+                            &account_key,
+                            existing.checked_at.max(stored.checked_at),
+                        )?;
+                    }
+                    tx.commit()?;
+                    return Ok((
+                        Some(existing),
+                        false,
+                        Some("已有较新的官方查询结果，已保留官方额度".into()),
+                    ));
+                }
                 if stored.checked_at < existing.checked_at {
                     if explicit_identity {
-                        set_active_quota_account_key_tx(&tx, provider, &account_key)?;
+                        set_active_quota_account_key_tx(
+                            &tx,
+                            provider,
+                            &account_key,
+                            existing.checked_at,
+                        )?;
                     }
                     tx.commit()?;
                     return Ok((
@@ -384,7 +495,12 @@ impl Store {
                 }
                 if existing == stored {
                     if explicit_identity {
-                        set_active_quota_account_key_tx(&tx, provider, &account_key)?;
+                        set_active_quota_account_key_tx(
+                            &tx,
+                            provider,
+                            &account_key,
+                            existing.checked_at,
+                        )?;
                     }
                     tx.commit()?;
                     return Ok((
@@ -402,7 +518,7 @@ impl Store {
              VALUES(?1, ?2, ?3, ?4, ?5)",
             rusqlite::params![provider, account_key, stored.checked_at, updated_at, encoded],
         )?;
-        set_active_quota_account_key_tx(&tx, provider, &account_key)?;
+        set_active_quota_account_key_tx(&tx, provider, &account_key, stored.checked_at)?;
         if provider == "codex" {
             tx.execute("INSERT OR REPLACE INTO last_quota VALUES (1,?1)", [&encoded])?;
         }
@@ -416,19 +532,15 @@ fn quota_has_effective_data(q: &crate::quota::Quota) -> bool {
 }
 
 fn quota_has_explicit_identity(q: &crate::quota::Quota) -> bool {
-    if q.account_id
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|s| !s.is_empty())
-    {
-        return true;
-    }
-    let acc = q.account.trim();
-    !acc.is_empty() && acc != "未提供账号" && acc != "_default"
+    crate::quota::has_explicit_identity(q)
 }
 
 fn quota_active_account_meta_key(provider: &str) -> String {
     format!("quota_active_account:{provider}")
+}
+
+fn quota_active_account_at_meta_key(provider: &str) -> String {
+    format!("quota_active_account_at:{provider}")
 }
 
 fn active_quota_account_key_conn(db: &Connection, provider: &str) -> Result<Option<String>> {
@@ -439,26 +551,63 @@ fn active_quota_account_key_conn(db: &Connection, provider: &str) -> Result<Opti
     Ok(raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
 }
 
+fn active_quota_account_at_conn(db: &Connection, provider: &str) -> Result<Option<i64>> {
+    let key = quota_active_account_at_meta_key(provider);
+    let raw: Option<String> = db
+        .query_row("SELECT value FROM meta WHERE key=?1", [&key], |r| r.get(0))
+        .optional()?;
+    Ok(raw.and_then(|s| s.trim().parse::<i64>().ok()))
+}
+
+fn active_quota_timestamp_conn(db: &Connection, provider: &str) -> Result<Option<i64>> {
+    let meta_ts = active_quota_account_at_conn(db, provider)?;
+    let cached_ts = match active_quota_account_key_conn(db, provider)? {
+        Some(active_key) => {
+            latest_effective_quota_conn(db, provider, Some(&active_key))?.map(|q| q.checked_at)
+        }
+        None => latest_effective_quota_conn(db, provider, None)?.map(|q| q.checked_at),
+    };
+    Ok(match (meta_ts, cached_ts) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    })
+}
+
 fn set_active_quota_account_key_tx(
     tx: &rusqlite::Transaction<'_>,
     provider: &str,
     account_key: &str,
+    checked_at: i64,
 ) -> Result<()> {
+    let prev_key = active_quota_account_key_conn(tx, provider)?;
+    let prev_ts = active_quota_account_at_conn(tx, provider)?;
+    let effective_ts = if prev_key.as_deref() == Some(account_key) {
+        prev_ts.map_or(checked_at, |p| p.max(checked_at))
+    } else {
+        checked_at
+    };
     let key = quota_active_account_meta_key(provider);
     tx.execute(
         "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
         rusqlite::params![key, account_key],
     )?;
+    let ts_key = quota_active_account_at_meta_key(provider);
+    tx.execute(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
+        rusqlite::params![ts_key, effective_ts.to_string()],
+    )?;
     Ok(())
 }
 
-fn latest_effective_quota_tx(
-    tx: &rusqlite::Transaction<'_>,
+fn latest_effective_quota_conn(
+    db: &Connection,
     provider: &str,
     account_key: Option<&str>,
 ) -> Result<Option<crate::quota::Quota>> {
     if let Some(key) = account_key {
-        let raw: Option<String> = tx
+        let raw: Option<String> = db
             .query_row(
                 "SELECT data FROM quota_snapshots WHERE provider=?1 AND account_key=?2",
                 rusqlite::params![provider, key],
@@ -473,7 +622,7 @@ fn latest_effective_quota_tx(
         }
         return Ok(None);
     }
-    let mut stmt = tx.prepare(
+    let mut stmt = db.prepare(
         "SELECT data FROM quota_snapshots
          WHERE provider=?1
          ORDER BY checked_at DESC, updated_at DESC",
@@ -497,7 +646,7 @@ fn quota_legacy_account_key(account: &str) -> String {
     }
 }
 
-fn quota_snapshot_account_key(snapshot: &crate::quota::Quota) -> String {
+pub fn quota_snapshot_account_key(snapshot: &crate::quota::Quota) -> String {
     if let Some(id) = snapshot
         .account_id
         .as_deref()

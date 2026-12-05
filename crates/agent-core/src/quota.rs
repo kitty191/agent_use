@@ -63,6 +63,22 @@ pub struct QuotaRefreshResult {
     pub quota: Option<Quota>,
     pub fresh: bool,
     pub message: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub retry_after_secs: Option<u64>,
+}
+
+pub fn has_explicit_identity(q: &Quota) -> bool {
+    if q.account_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        return true;
+    }
+    let acc = q.account.trim();
+    !acc.is_empty() && acc != "未提供账号" && acc != "_default"
 }
 
 /// Pure-Rust FIPS 180-4 SHA-256 for deterministic, non-reversible account IDs without extra crate deps.
@@ -488,7 +504,10 @@ fn parse_ai_credits(val: &Value) -> Option<CreditBalance> {
     Some(CreditBalance { amount, unit })
 }
 
-pub fn parse_antigravity_statusline_value(val: &Value, fallback_captured_at: i64) -> Result<Quota> {
+pub fn parse_antigravity_statusline_value_with_meta(
+    val: &Value,
+    fallback_captured_at: i64,
+) -> Result<(Quota, bool)> {
     let obj = val
         .as_object()
         .context("Antigravity statusLine 快照格式无效")?;
@@ -499,11 +518,12 @@ pub fn parse_antigravity_statusline_value(val: &Value, fallback_captured_at: i64
         );
     }
 
-    let checked_at = parse_timestamp_sec(obj.get("checked_at"))
+    let explicit_checked_at = parse_timestamp_sec(obj.get("checked_at"))
         .or_else(|| parse_timestamp_sec(obj.get("captured_at")))
         .or_else(|| parse_timestamp_sec(obj.get("timestamp")))
-        .or_else(|| parse_timestamp_sec(obj.get("updated_at")))
-        .unwrap_or(fallback_captured_at);
+        .or_else(|| parse_timestamp_sec(obj.get("updated_at")));
+    let has_explicit_timestamp = explicit_checked_at.is_some();
+    let checked_at = explicit_checked_at.unwrap_or(fallback_captured_at);
 
     let raw_email = obj
         .get("email")
@@ -661,23 +681,31 @@ pub fn parse_antigravity_statusline_value(val: &Value, fallback_captured_at: i64
         }
     }
 
-    Ok(Quota {
-        provider: "antigravity".into(),
-        account_id,
-        account,
-        plan,
-        checked_at,
-        source: "Antigravity CLI statusLine".into(),
-        source_kind: "local_snapshot".into(),
-        ai_credits: parse_ai_credits(val),
-        windows: grouped.into_values().collect(),
-    })
+    Ok((
+        Quota {
+            provider: "antigravity".into(),
+            account_id,
+            account,
+            plan,
+            checked_at,
+            source: "Antigravity CLI statusLine".into(),
+            source_kind: "local_snapshot".into(),
+            ai_credits: parse_ai_credits(val),
+            windows: grouped.into_values().collect(),
+        },
+        has_explicit_timestamp,
+    ))
 }
 
-pub fn read_antigravity_statusline(path: &Path) -> Result<Quota> {
+pub fn parse_antigravity_statusline_value(val: &Value, fallback_captured_at: i64) -> Result<Quota> {
+    parse_antigravity_statusline_value_with_meta(val, fallback_captured_at).map(|(q, _)| q)
+}
+
+fn read_statusline_payload(path: &Path) -> Result<(Value, i64)> {
     let file = std::fs::File::open(path)
         .with_context(|| format!("无法读取 Antigravity statusLine 快照 {}", path.display()))?;
-    let fallback_ts = file.metadata()
+    let fallback_ts = file
+        .metadata()
         .ok()
         .and_then(|m| m.modified().ok())
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
@@ -685,7 +713,432 @@ pub fn read_antigravity_statusline(path: &Path) -> Result<Quota> {
         .unwrap_or_else(|| chrono::Utc::now().timestamp());
     let val: Value = serde_json::from_reader(std::io::BufReader::new(file))
         .with_context(|| format!("解析 Antigravity statusLine JSON 失败: {}", path.display()))?;
-    parse_antigravity_statusline_value(&val, fallback_ts)
+    Ok((val, fallback_ts))
+}
+
+pub fn read_antigravity_statusline_with_meta(path: &Path) -> Result<(Quota, bool)> {
+    let (payload, modified_at) = read_statusline_payload(path)?;
+    parse_antigravity_statusline_value_with_meta(&payload, modified_at)
+}
+
+pub fn read_antigravity_statusline(path: &Path) -> Result<Quota> {
+    read_antigravity_statusline_with_meta(path).map(|(q, _)| q)
+}
+
+fn classify_antigravity_cli_error(raw_output: &str) -> String {
+    let raw = raw_output.to_lowercase();
+    if raw.contains("429")
+        || raw.contains("rate limit")
+        || raw.contains("too many requests")
+        || raw.contains("resource_exhausted")
+    {
+        return "Antigravity 额度查询受到限流，请稍后重试".into();
+    }
+    if raw.contains("sign in")
+        || raw.contains("not signed in")
+        || raw.contains("not logged in")
+        || raw.contains("please login")
+        || raw.contains("unauth")
+        || raw.contains("401")
+        || raw.contains("403")
+        || raw.contains("credential")
+        || raw.contains("token expired")
+        || raw.contains("invalid_token")
+        || raw.contains("no active account")
+    {
+        return "Antigravity 尚未登录，请先在 Antigravity CLI 完成登录".into();
+    }
+    if raw.contains("dns")
+        || raw.contains("network")
+        || raw.contains("connect")
+        || raw.contains("timeout")
+        || raw.contains("timed out")
+        || raw.contains("tls")
+        || raw.contains("ssl")
+        || raw.contains("socket")
+        || raw.contains("offline")
+        || raw.contains("unreachable")
+        || raw.contains("econnrefused")
+        || raw.contains("enotfound")
+        || raw.contains("ehostunreach")
+        || raw.contains("reset by peer")
+        || raw.contains("broken pipe")
+        || raw.contains("transport")
+    {
+        return "Antigravity 网络查询失败，请检查网络连接后重试".into();
+    }
+    "Antigravity CLI 额度查询失败，请检查本机 agy 状态".into()
+}
+
+fn build_finder_safe_path(binary: &Path) -> Result<std::ffi::OsString> {
+    let mut dirs = Vec::new();
+    if let Some(parent) = binary.parent() {
+        dirs.push(parent.to_owned());
+    }
+    if let Ok(resolved) = binary.canonicalize() {
+        if let Some(parent) = resolved.parent() {
+            if !dirs.iter().any(|d| d == parent) {
+                dirs.push(parent.to_owned());
+            }
+        }
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    dirs.extend(std::env::split_paths(&path));
+    for fallback in ["/opt/homebrew/bin", "/usr/local/bin"] {
+        let fb = PathBuf::from(fallback);
+        if !dirs.iter().any(|d| d == &fb) {
+            dirs.push(fb);
+        }
+    }
+    Ok(std::env::join_paths(dirs)?)
+}
+
+fn parse_cli_json_stdout(stdout: &str) -> Result<Value> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        bail!("Antigravity CLI 返回空输出");
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        return Ok(val);
+    }
+    for line in trimmed.lines().rev() {
+        let candidate = line.trim();
+        if candidate.starts_with('{') {
+            if let Ok(val) = serde_json::from_str::<Value>(candidate) {
+                return Ok(val);
+            }
+        }
+    }
+    bail!("无法解析 Antigravity CLI 返回的 JSON 数据")
+}
+
+/// Parses official `agy usage --json` output strictly from `command.data.groups[].buckets[]`.
+/// Top-level `usage` is token accounting metadata and is intentionally never used for account quota.
+pub fn parse_antigravity_cli_usage_value(val: &Value, checked_at: i64) -> Result<Quota> {
+    let obj = val
+        .as_object()
+        .context("Antigravity CLI 返回格式无效")?;
+
+    if let Some(status) = obj.get("status").and_then(|v| v.as_str()) {
+        if !status.eq_ignore_ascii_case("success") {
+            let detail = obj
+                .get("error")
+                .map(|v| v.to_string())
+                .or_else(|| obj.get("response").and_then(|v| v.as_str()).map(String::from))
+                .unwrap_or_else(|| status.to_string());
+            bail!("{}", classify_antigravity_cli_error(&detail));
+        }
+    }
+
+    let data = obj
+        .get("command")
+        .and_then(|c| c.get("data"))
+        .and_then(|d| d.as_object())
+        .context("Antigravity CLI 输出缺少 command.data")?;
+
+    let groups = data
+        .get("groups")
+        .and_then(|g| g.as_array())
+        .context("Antigravity CLI 输出缺少 command.data.groups")?;
+
+    let pick_str = |key: &str| -> Option<&str> {
+        data.get(key)
+            .or_else(|| obj.get(key))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let raw_email = pick_str("email");
+    let raw_identity = raw_email
+        .or_else(|| pick_str("account_id"))
+        .or_else(|| pick_str("user_id"));
+    let account_id = raw_identity.and_then(|id| stable_account_id("antigravity", id));
+    let account = raw_email
+        .map(mask_email)
+        .unwrap_or_else(|| "未提供账号".into());
+    let plan = pick_str("plan_tier")
+        .or_else(|| pick_str("plan"))
+        .map(String::from);
+
+    let mut windows: Vec<Window> = Vec::new();
+    let mut seen_pools: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for group in groups {
+        let Some(buckets) = group.get("buckets").and_then(|b| b.as_array()) else {
+            continue;
+        };
+        for bucket in buckets {
+            let Some(bobj) = bucket.as_object() else {
+                continue;
+            };
+            let Some(pool_id) = bobj
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+
+            let remaining_percent = bobj
+                .get("remaining_fraction")
+                .and_then(|v| v.as_f64())
+                .filter(|f| f.is_finite() && (0.0..=1.0).contains(f))
+                .map(|f| (f * 100.0).clamp(0.0, 100.0));
+
+            let remaining_amount = bobj
+                .get("remaining_amount")
+                .and_then(|v| v.as_f64())
+                .filter(|a| a.is_finite() && *a >= 0.0);
+
+            let unit = bobj
+                .get("unit")
+                .or_else(|| bobj.get("amount_unit"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+
+            let disabled = bobj
+                .get("disabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+
+            // Idle pools report Unix epoch `1970-01-01T00:00:00Z` (ts == 0) as placeholder.
+            let reset = parse_timestamp_sec(bobj.get("reset_time")).filter(|&ts| ts > 0);
+
+            if remaining_percent.is_none()
+                && remaining_amount.is_none()
+                && reset.is_none()
+                && !disabled
+            {
+                continue;
+            }
+
+            let minutes = bobj
+                .get("window_minutes")
+                .and_then(|v| v.as_u64())
+                .or_else(|| match bobj.get("window").and_then(|v| v.as_str()) {
+                    Some(w) if w.eq_ignore_ascii_case("weekly") => Some(10080),
+                    Some(w) if w.eq_ignore_ascii_case("5h") => Some(300),
+                    _ => None,
+                });
+            let used = remaining_percent.map(|p| 100.0 - p).unwrap_or(0.0);
+
+            if !seen_pools.insert(pool_id.to_string()) {
+                continue;
+            }
+            windows.push(Window {
+                pool: pool_id.to_string(),
+                minutes,
+                used,
+                reset,
+                label: None,
+                models: Vec::new(),
+                remaining_percent,
+                remaining_amount,
+                unit,
+                disabled,
+            });
+        }
+    }
+
+    let ai_credits = parse_ai_credits(val)
+        .or_else(|| obj.get("command").and_then(|c| c.get("data")).and_then(parse_ai_credits));
+
+    ensure!(
+        !windows.is_empty() || ai_credits.is_some(),
+        "Antigravity CLI 未返回有效额度池数据"
+    );
+
+    Ok(Quota {
+        provider: "antigravity".into(),
+        account_id,
+        account,
+        plan,
+        checked_at,
+        source: "官方 CLI".into(),
+        source_kind: "live_query".into(),
+        ai_credits,
+        windows,
+    })
+}
+
+pub async fn query_antigravity(binary: &Path) -> Result<Quota> {
+    query_antigravity_with_timeout(binary, Duration::from_secs(25)).await
+}
+
+pub async fn query_antigravity_with_timeout(binary: &Path, limit: Duration) -> Result<Quota> {
+    ensure!(
+        binary.is_file(),
+        "未找到可执行的 Antigravity CLI（已记录路径不存在），请点击「重新扫描」"
+    );
+    let mut cmd = Command::new(binary);
+    cmd.env("PATH", build_finder_safe_path(binary)?);
+    let child = cmd
+        .args(["usage", "--json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("无法启动 Antigravity CLI，请检查安装后点击「重新扫描」")?;
+
+    let output = timeout(limit, child.wait_with_output())
+        .await
+        .map_err(|_| anyhow!("Antigravity CLI 查询超时，请稍后重试"))?
+        .context("等待 Antigravity CLI 执行结果失败")?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        let combined = format!("{stdout}\n{stderr}");
+        bail!("{}", classify_antigravity_cli_error(&combined));
+    }
+
+    let val = parse_cli_json_stdout(&stdout)?;
+    parse_antigravity_cli_usage_value(&val, chrono::Utc::now().timestamp())
+}
+
+fn fallback_antigravity_confirmed_quota(
+    store: &crate::store::Store,
+    explicit_statusline: Option<&Path>,
+    data_dir: &Path,
+    home: &Path,
+) -> Result<Option<Quota>> {
+    let path = discover_antigravity_statusline_path_with_explicit(explicit_statusline, data_dir, home);
+    if let Some((payload, modified_at)) = path.and_then(|p| read_statusline_payload(&p).ok()) {
+        if let Ok((snapshot, explicit_ts)) = parse_antigravity_statusline_value_with_meta(&payload, modified_at) {
+            if has_explicit_identity(&snapshot) {
+                let (effective, _, _) = store.merge_statusline(&snapshot, (!explicit_ts).then_some(&payload))?;
+                return Ok(effective.filter(has_explicit_identity));
+            }
+        }
+    }
+    Ok(store.cached_quota_for("antigravity", None)?.filter(has_explicit_identity))
+}
+
+/// Refreshes Antigravity quota:
+/// - When `binary` (`agy`) is present, runs live `agy usage --json` first and only persists to
+///   account-keyed DB cache if account ownership is confirmed.
+/// - On CLI failure / unavailability / timeout / unauthenticated, falls back to the latest
+///   confirmed-account snapshot without advancing `checked_at` and returns backoff guidance.
+/// - When no `agy` binary is configured (Desktop-only), uses local statusLine snapshot discovery.
+pub async fn refresh_antigravity_quota(
+    store: &crate::store::Store,
+    binary: Option<&Path>,
+    explicit_statusline: Option<&Path>,
+    data_dir: &Path,
+    home: &Path,
+    cli_timeout: Duration,
+) -> Result<QuotaRefreshResult> {
+    store.enabled_agent("antigravity")?;
+
+    if let Some(bin) = binary {
+        if bin.is_file() {
+            match query_antigravity_with_timeout(bin, cli_timeout).await {
+                Ok(live_snapshot) => {
+                    if has_explicit_identity(&live_snapshot) {
+                        let (effective, updated, note) =
+                            store.merge_quota_for("antigravity", &live_snapshot)?;
+                        return Ok(QuotaRefreshResult {
+                            quota: effective,
+                            fresh: updated,
+                            message: note,
+                            error: None,
+                            retry_after_secs: None,
+                        });
+                    }
+                    // Official CLI succeeded without reporting explicit account identity:
+                    // deliver live values to UI immediately without overwriting any named account's DB cache.
+                    return Ok(QuotaRefreshResult {
+                        quota: Some(live_snapshot),
+                        fresh: true,
+                        message: None,
+                        error: None,
+                        retry_after_secs: None,
+                    });
+                }
+                Err(cli_err) => {
+                    let err_msg = cli_err.to_string();
+                    let retry_after_secs = if err_msg.contains("限流") {
+                        Some(300)
+                    } else {
+                        Some(120)
+                    };
+                    let fallback = fallback_antigravity_confirmed_quota(
+                        store,
+                        explicit_statusline,
+                        data_dir,
+                        home,
+                    )?;
+                    let note = if fallback.is_some() {
+                        format!("{err_msg}，已回退上次额度")
+                    } else {
+                        err_msg.clone()
+                    };
+                    return Ok(QuotaRefreshResult {
+                        quota: fallback,
+                        fresh: false,
+                        message: Some(note),
+                        error: Some(err_msg),
+                        retry_after_secs,
+                    });
+                }
+            }
+        }
+        let err_msg =
+            "已记录的 Antigravity CLI（agy）路径不可用，请点击「重新扫描」重新定位".to_string();
+        let fallback = fallback_antigravity_confirmed_quota(
+            store,
+            explicit_statusline,
+            data_dir,
+            home,
+        )?;
+        let note = if fallback.is_some() {
+            format!("{err_msg}，已回退上次额度")
+        } else {
+            err_msg.clone()
+        };
+        return Ok(QuotaRefreshResult {
+            quota: fallback,
+            fresh: false,
+            message: Some(note),
+            error: Some(err_msg),
+            retry_after_secs: Some(120),
+        });
+    }
+
+    if let Some(path) =
+        discover_antigravity_statusline_path_with_explicit(explicit_statusline, data_dir, home)
+    {
+        let (payload, modified_at) = read_statusline_payload(&path)?;
+        let (snapshot, explicit_ts) = parse_antigravity_statusline_value_with_meta(&payload, modified_at)?;
+        let (effective, _, note) = store.merge_statusline(&snapshot, (!explicit_ts).then_some(&payload))?;
+        return Ok(QuotaRefreshResult {
+            quota: effective,
+            fresh: false,
+            message: note,
+            error: None,
+            retry_after_secs: None,
+        });
+    }
+
+    let cached = store.cached_quota_for("antigravity", None)?;
+    let has_active = store.has_active_quota_account("antigravity")?;
+    let msg = if cached.is_some() {
+        "未检测到新的 Antigravity CLI statusLine 快照，保留上次额度；桌面版可在 Antigravity 设置 → Models 查看"
+    } else if has_active {
+        "该账号暂无有效额度快照"
+    } else {
+        "当前仅检测到 Antigravity 桌面版，模型限额请在 Antigravity 设置 → Models 查看；若使用 Antigravity CLI，可复制下方桥接配置接入 statusLine 快照。"
+    };
+    Ok(QuotaRefreshResult {
+        quota: cached,
+        fresh: false,
+        message: Some(msg.into()),
+        error: None,
+        retry_after_secs: None,
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

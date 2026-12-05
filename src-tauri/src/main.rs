@@ -130,50 +130,26 @@ async fn refresh_provider_quota_inner(
             quota: effective,
             fresh: updated,
             message: note,
+            error: None,
+            retry_after_secs: None,
         });
     }
 
     if id == "antigravity" {
-        app.db
+        let agent = app
+            .db
             .enabled_agent("antigravity")
             .map_err(|e| e.to_string())?;
-        if let Some(path) = quota::discover_antigravity_statusline_path_with_explicit(
+        return quota::refresh_antigravity_quota(
+            &app.db,
+            agent.binary.as_deref(),
             app.explicit_statusline_path.as_deref(),
             &app.data_dir,
             &app.home,
-        ) {
-            let snapshot = quota::read_antigravity_statusline(&path).map_err(|e| e.to_string())?;
-            let (effective, _updated, note) = app
-                .db
-                .merge_quota_for("antigravity", &snapshot)
-                .map_err(|e| e.to_string())?;
-            return Ok(quota::QuotaRefreshResult {
-                quota: effective,
-                // Local statusLine file import is a captured snapshot, never an online live query.
-                fresh: false,
-                message: note,
-            });
-        }
-        let cached = app
-            .db
-            .cached_quota_for("antigravity", None)
-            .map_err(|e| e.to_string())?;
-        let has_active = app
-            .db
-            .has_active_quota_account("antigravity")
-            .map_err(|e| e.to_string())?;
-        let msg = if cached.is_some() {
-            "未检测到新的 Antigravity CLI statusLine 快照，保留上次采集结果；桌面版可在 Antigravity 设置 → Models 查看"
-        } else if has_active {
-            "该账号暂无有效额度快照"
-        } else {
-            "当前仅检测到 Antigravity 桌面版，模型限额请在 Antigravity 设置 → Models 查看；若使用 Antigravity CLI，可复制下方桥接配置接入 statusLine 快照。"
-        };
-        return Ok(quota::QuotaRefreshResult {
-            quota: cached,
-            fresh: false,
-            message: Some(msg.into()),
-        });
+            std::time::Duration::from_secs(25),
+        )
+        .await
+        .map_err(|e| e.to_string());
     }
 
     app.db.enabled_agent(id).map_err(|e| e.to_string())?;
@@ -185,6 +161,8 @@ async fn refresh_provider_quota_inner(
         quota: cached,
         fresh: false,
         message: Some("当前平台暂无可自动读取的在线额度来源".into()),
+        error: None,
+        retry_after_secs: None,
     })
 }
 #[tauri::command]
@@ -254,31 +232,53 @@ fn set_compact_mode(
 ) -> Result<(), String> {
     use tauri::{LogicalSize, Size};
     if compact {
-        if let (Ok(outer), Ok(scale)) = (window.inner_size(), window.scale_factor()) {
-            let w = outer.width as f64 / scale;
-            let h = outer.height as f64 / scale;
+        let mut prev_size = app
+            .expanded_size
+            .lock()
+            .map(|s| *s)
+            .unwrap_or((660.0, 800.0));
+        if let (Ok(inner), Ok(scale)) = (window.inner_size(), window.scale_factor()) {
+            let w = inner.width as f64 / scale;
+            let h = inner.height as f64 / scale;
             if w >= 500.0 && h >= 500.0 {
+                prev_size = (w, h);
                 if let Ok(mut saved) = app.expanded_size.lock() {
-                    *saved = (w, h);
+                    *saved = prev_size;
                 }
             }
         }
-        let _ = window.set_min_size(Some(Size::Logical(LogicalSize::new(260.0, 56.0))));
-        let _ = window.set_resizable(false);
         window
-            .set_size(Size::Logical(LogicalSize::new(360.0, 62.0)))
-            .map_err(|e| e.to_string())
+            .set_min_size(Some(Size::Logical(LogicalSize::new(260.0, 56.0))))
+            .map_err(|e| e.to_string())?;
+        if let Err(err) = window.set_resizable(false) {
+            let _ = window.set_min_size(Some(Size::Logical(LogicalSize::new(540.0, 640.0))));
+            return Err(err.to_string());
+        }
+        if let Err(err) = window.set_size(Size::Logical(LogicalSize::new(360.0, 62.0))) {
+            let _ = window.set_resizable(true);
+            let _ = window.set_min_size(Some(Size::Logical(LogicalSize::new(540.0, 640.0))));
+            let _ = window.set_size(Size::Logical(LogicalSize::new(prev_size.0, prev_size.1)));
+            return Err(err.to_string());
+        }
+        Ok(())
     } else {
         let (w, h) = app
             .expanded_size
             .lock()
             .map(|s| *s)
-            .unwrap_or((660.0, 776.0));
-        let _ = window.set_resizable(true);
-        let _ = window.set_min_size(Some(Size::Logical(LogicalSize::new(540.0, 640.0))));
-        window
-            .set_size(Size::Logical(LogicalSize::new(w, h)))
-            .map_err(|e| e.to_string())
+            .unwrap_or((660.0, 800.0));
+        window.set_resizable(true).map_err(|e| e.to_string())?;
+        if let Err(err) = window.set_min_size(Some(Size::Logical(LogicalSize::new(540.0, 640.0)))) {
+            let _ = window.set_resizable(false);
+            return Err(err.to_string());
+        }
+        if let Err(err) = window.set_size(Size::Logical(LogicalSize::new(w, h))) {
+            let _ = window.set_min_size(Some(Size::Logical(LogicalSize::new(260.0, 56.0))));
+            let _ = window.set_resizable(false);
+            let _ = window.set_size(Size::Logical(LogicalSize::new(360.0, 62.0)));
+            return Err(err.to_string());
+        }
+        Ok(())
     }
 }
 
@@ -318,7 +318,7 @@ fn main() {
                 explicit_statusline_path,
                 querying: Mutex::default(),
                 monitors: Mutex::default(),
-                expanded_size: Mutex::new((660.0, 776.0)),
+                expanded_size: Mutex::new((660.0, 800.0)),
             });
             Ok(())
         })

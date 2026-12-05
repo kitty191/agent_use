@@ -3910,3 +3910,858 @@ fn antigravity_multi_root_collects_both_desktop_and_cli_brain_directories() -> a
     assert_eq!(u2.today_complete_steps, 3);
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn antigravity_cli_usage_overrides_old_95_7_snapshot_with_live_71_6_and_preserves_account_isolation()
+-> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir()?;
+    let data_dir = dir.path().join("data");
+    let home_dir = dir.path().join("home");
+    fs::create_dir_all(&data_dir)?;
+    fs::create_dir_all(&home_dir)?;
+
+    let old_ts = 1_796_472_000i64;
+    let statusline_file = data_dir.join("antigravity_statusline.json");
+    fs::write(
+        &statusline_file,
+        serde_json::json!({
+            "product": "antigravity",
+            "email": "alice@example.com",
+            "plan_tier": "Google AI Pro",
+            "captured_at": old_ts,
+            "quota": {
+                "gemini-5h": { "remaining_fraction": 0.957, "reset_time": "2026-12-05T16:17:34Z" },
+                "gemini-weekly": { "remaining_fraction": 0.963, "reset_time": "2026-12-09T14:06:22Z" },
+                "3p-5h": { "remaining_fraction": 1.0, "reset_time": "1970-01-01T00:00:00Z" },
+                "3p-weekly": { "remaining_fraction": 1.0, "reset_time": "1970-01-01T00:00:00Z" }
+            }
+        })
+        .to_string(),
+    )?;
+
+    // Mock official `agy` binary returning real `agy usage --json` schema (no email, non-zero top-level usage).
+    let mock_agy = dir.path().join("agy");
+    fs::write(
+        &mock_agy,
+        r#"#!/bin/sh
+if [ "$1" = "usage" ] && [ "$2" = "--json" ]; then
+  cat <<'EOF'
+{"conversation_id":"","status":"SUCCESS","response":"ok","duration_seconds":0,"num_turns":0,"usage":{"input_tokens":999999,"output_tokens":50000,"total_tokens":1049999},"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.8905,"reset_time":"2026-12-09T14:06:22Z"},{"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.716,"reset_time":"2026-12-05T16:17:34Z"}]},{"name":"Claude and GPT models","buckets":[{"id":"3p-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"},{"id":"3p-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}]}]}}}
+EOF
+  exit 0
+fi
+exit 2
+"#,
+    )?;
+    fs::set_permissions(&mock_agy, fs::Permissions::from_mode(0o755))?;
+
+    let store = Store::open(&data_dir.join("monitor.sqlite"))?;
+    store.settings(false, || {
+        vec![agent_core::discovery::Agent {
+            id: "antigravity".into(),
+            name: "Antigravity".into(),
+            status: "installed".into(),
+            binary: Some(mock_agy.clone()),
+        }]
+    })?;
+    store.select(vec!["antigravity".into()])?;
+
+    // Seed DB with old 95.7% statusLine snapshot first.
+    let old_q = quota::read_antigravity_statusline(&statusline_file)?;
+    store.merge_quota_for("antigravity", &old_q)?;
+    let seeded = store.cached_quota_for("antigravity", None)?.unwrap();
+    let seeded_5h = seeded.windows.iter().find(|w| w.pool == "gemini-5h").unwrap();
+    assert!((seeded_5h.remaining_percent.unwrap() - 95.7).abs() < 1e-6);
+
+    // Refresh with official CLI -> MUST return live 71.6% (NOT old 95.7%), source="官方 CLI", fresh=true!
+    let live_res = quota::refresh_antigravity_quota(
+        &store,
+        Some(&mock_agy),
+        None,
+        &data_dir,
+        &home_dir,
+        std::time::Duration::from_secs(15),
+    )
+    .await?;
+    assert!(live_res.fresh);
+    assert!(live_res.error.is_none());
+    let live_q = live_res.quota.expect("must return live CLI quota");
+    assert_eq!(live_q.source, "官方 CLI");
+    assert_eq!(live_q.source_kind, "live_query");
+    assert_eq!(live_q.windows.len(), 4);
+
+    let g5h = live_q.windows.iter().find(|w| w.pool == "gemini-5h").unwrap();
+    let gwk = live_q.windows.iter().find(|w| w.pool == "gemini-weekly").unwrap();
+    let tp5h = live_q.windows.iter().find(|w| w.pool == "3p-5h").unwrap();
+    let tpwk = live_q.windows.iter().find(|w| w.pool == "3p-weekly").unwrap();
+    assert!((g5h.remaining_percent.unwrap() - 71.6).abs() < 1e-6);
+    assert_eq!(g5h.minutes, Some(300));
+    assert_eq!(g5h.reset, Some(1_796_487_454));
+    assert!((gwk.remaining_percent.unwrap() - 89.05).abs() < 1e-6);
+    assert_eq!(gwk.minutes, Some(10080));
+    assert_eq!(gwk.reset, Some(1_796_825_182));
+    assert_eq!(tp5h.remaining_percent, Some(100.0));
+    assert_eq!(tp5h.reset, None);
+    assert_eq!(tpwk.remaining_percent, Some(100.0));
+    assert_eq!(tpwk.reset, None);
+
+    // Account isolation: anonymous CLI output MUST NOT overwrite Alice's persisted DB row!
+    let cached_after_anon = store.cached_quota_for("antigravity", None)?.unwrap();
+    assert_eq!(cached_after_anon.account, "a***@example.com");
+    assert_eq!(cached_after_anon.checked_at, old_ts);
+    let cached_5h = cached_after_anon
+        .windows
+        .iter()
+        .find(|w| w.pool == "gemini-5h")
+        .unwrap();
+    assert!((cached_5h.remaining_percent.unwrap() - 95.7).abs() < 1e-6);
+
+    // When CLI DOES return explicit email ownership, it persists into that account's isolated cache.
+    let mock_agy_with_email = dir.path().join("agy-named");
+    fs::write(
+        &mock_agy_with_email,
+        r#"#!/bin/sh
+cat <<'EOF'
+{"status":"SUCCESS","email":"alice@example.com","plan_tier":"Google AI Pro","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.716,"reset_time":"2026-12-05T16:17:34Z"}]}]}}}
+EOF
+"#,
+    )?;
+    fs::set_permissions(&mock_agy_with_email, fs::Permissions::from_mode(0o755))?;
+    let named_res = quota::refresh_antigravity_quota(
+        &store,
+        Some(&mock_agy_with_email),
+        None,
+        &data_dir,
+        &home_dir,
+        std::time::Duration::from_secs(15),
+    )
+    .await?;
+    assert!(named_res.fresh);
+    let cached_after_named = store.cached_quota_for("antigravity", None)?.unwrap();
+    assert_eq!(cached_after_named.source, "官方 CLI");
+    assert_eq!(cached_after_named.account, "a***@example.com");
+    assert!(cached_after_named.checked_at > old_ts);
+    assert!((cached_after_named.windows[0].remaining_percent.unwrap() - 71.6).abs() < 1e-6);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn antigravity_cli_failure_falls_back_to_confirmed_account_and_never_advances_time()
+-> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir()?;
+    let data_dir = dir.path().join("data");
+    let home_dir = dir.path().join("home");
+    fs::create_dir_all(&data_dir)?;
+    fs::create_dir_all(&home_dir)?;
+
+    let old_ts = 1_796_400_000i64;
+    let statusline_file = data_dir.join("antigravity_statusline.json");
+    fs::write(
+        &statusline_file,
+        serde_json::json!({
+            "product": "antigravity",
+            "email": "alice@example.com",
+            "captured_at": old_ts,
+            "quota": {
+                "gemini-5h": { "remaining_fraction": 0.957, "reset_time": "2026-12-05T16:17:34Z" }
+            }
+        })
+        .to_string(),
+    )?;
+
+    let store = Store::open(&data_dir.join("monitor.sqlite"))?;
+    store.settings(false, || {
+        vec![agent_core::discovery::Agent {
+            id: "antigravity".into(),
+            name: "Antigravity".into(),
+            status: "installed".into(),
+            binary: None,
+        }]
+    })?;
+    store.select(vec!["antigravity".into()])?;
+
+    // Desktop-only re-reading same file twice never marks fresh or advances checked_at.
+    let sl1 = quota::refresh_antigravity_quota(
+        &store,
+        None,
+        None,
+        &data_dir,
+        &home_dir,
+        std::time::Duration::from_secs(5),
+    )
+    .await?;
+    let sl2 = quota::refresh_antigravity_quota(
+        &store,
+        None,
+        None,
+        &data_dir,
+        &home_dir,
+        std::time::Duration::from_secs(5),
+    )
+    .await?;
+    assert!(!sl1.fresh && !sl2.fresh);
+    assert_eq!(sl1.quota.as_ref().unwrap().checked_at, old_ts);
+    assert_eq!(sl2.quota.as_ref().unwrap().checked_at, old_ts);
+
+    // 1. Unauthenticated CLI -> falls back to Alice's confirmed snapshot with original old_ts.
+    let agy_noauth = dir.path().join("agy-noauth");
+    fs::write(
+        &agy_noauth,
+        "#!/bin/sh\necho 'Error: Please sign in to view account usage.' >&2\nexit 1\n",
+    )?;
+    fs::set_permissions(&agy_noauth, fs::Permissions::from_mode(0o755))?;
+    let r_noauth = quota::refresh_antigravity_quota(
+        &store,
+        Some(&agy_noauth),
+        None,
+        &data_dir,
+        &home_dir,
+        std::time::Duration::from_secs(15),
+    )
+    .await?;
+    assert!(!r_noauth.fresh);
+    assert!(r_noauth.error.as_deref().unwrap_or("").contains("尚未登录"));
+    assert_eq!(r_noauth.retry_after_secs, Some(120));
+    let fb1 = r_noauth.quota.expect("must fall back to confirmed snapshot");
+    assert_eq!(fb1.checked_at, old_ts);
+    assert!((fb1.windows[0].remaining_percent.unwrap() - 95.7).abs() < 1e-6);
+
+    // 2. Timeout CLI -> falls back cleanly with unchanged old_ts.
+    let agy_slow = dir.path().join("agy-slow");
+    fs::write(&agy_slow, "#!/bin/sh\nsleep 2\n")?;
+    fs::set_permissions(&agy_slow, fs::Permissions::from_mode(0o755))?;
+    let r_timeout = quota::refresh_antigravity_quota(
+        &store,
+        Some(&agy_slow),
+        None,
+        &data_dir,
+        &home_dir,
+        std::time::Duration::from_millis(150),
+    )
+    .await?;
+    assert!(!r_timeout.fresh);
+    assert!(r_timeout.error.as_deref().unwrap_or("").contains("超时"));
+    assert_eq!(r_timeout.quota.unwrap().checked_at, old_ts);
+
+    // 3. Rate limit CLI -> returns 300s cooldown + unchanged old_ts fallback.
+    let agy_429 = dir.path().join("agy-429");
+    fs::write(
+        &agy_429,
+        "#!/bin/sh\necho '429 Too Many Requests' >&2\nexit 1\n",
+    )?;
+    fs::set_permissions(&agy_429, fs::Permissions::from_mode(0o755))?;
+    let r_429 = quota::refresh_antigravity_quota(
+        &store,
+        Some(&agy_429),
+        None,
+        &data_dir,
+        &home_dir,
+        std::time::Duration::from_secs(15),
+    )
+    .await?;
+    assert!(!r_429.fresh);
+    assert!(r_429.error.as_deref().unwrap_or("").contains("限流"));
+    assert_eq!(r_429.retry_after_secs, Some(300));
+    assert_eq!(r_429.quota.unwrap().checked_at, old_ts);
+
+    // 4. Switch statusLine to Bob (empty quota) + CLI fails -> must NOT leak Alice's 95.7%!
+    fs::write(
+        &statusline_file,
+        serde_json::json!({
+            "product": "antigravity",
+            "email": "bob@example.com",
+            "captured_at": old_ts + 50,
+            "quota": {}
+        })
+        .to_string(),
+    )?;
+    let r_bob = quota::refresh_antigravity_quota(
+        &store,
+        Some(&agy_noauth),
+        None,
+        &data_dir,
+        &home_dir,
+        std::time::Duration::from_secs(15),
+    )
+    .await?;
+    assert!(!r_bob.fresh);
+    assert!(
+        r_bob.quota.is_none(),
+        "must not leak Alice's cached quota when active account switched to Bob"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn antigravity_cli_failure_keeps_active_bob_official_quota_over_older_alice_disk_snapshot_and_preserves_real_switch()
+-> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir()?;
+    let data_dir = dir.path().join("data");
+    let home_dir = dir.path().join("home");
+    fs::create_dir_all(&data_dir)?;
+    fs::create_dir_all(&home_dir)?;
+
+    let mock_agy_bob = dir.path().join("agy-bob");
+    fs::write(
+        &mock_agy_bob,
+        r#"#!/bin/sh
+if [ "$1" = "usage" ] && [ "$2" = "--json" ]; then
+  cat <<'EOF'
+{"status":"SUCCESS","email":"bob@example.com","plan_tier":"Google AI Pro","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.716,"reset_time":"2026-12-05T16:17:34Z"}]}]}}}
+EOF
+  exit 0
+fi
+exit 2
+"#,
+    )?;
+    fs::set_permissions(&mock_agy_bob, fs::Permissions::from_mode(0o755))?;
+
+    let mock_agy_fail = dir.path().join("agy-fail");
+    fs::write(
+        &mock_agy_fail,
+        "#!/bin/sh\necho 'network connection failed' >&2\nexit 1\n",
+    )?;
+    fs::set_permissions(&mock_agy_fail, fs::Permissions::from_mode(0o755))?;
+
+    let db_path = data_dir.join("monitor.sqlite");
+    let store = Store::open(&db_path)?;
+    store.settings(false, || {
+        vec![agent_core::discovery::Agent {
+            id: "antigravity".into(),
+            name: "Antigravity".into(),
+            status: "installed".into(),
+            binary: Some(mock_agy_bob.clone()),
+        }]
+    })?;
+    store.select(vec!["antigravity".into()])?;
+
+    // 1. Seed Bob's confirmed official CLI quota (71.6%) into DB as active account.
+    let live_bob = quota::refresh_antigravity_quota(
+        &store,
+        Some(&mock_agy_bob),
+        None,
+        &data_dir,
+        &home_dir,
+        std::time::Duration::from_secs(15),
+    )
+    .await?;
+    assert!(live_bob.fresh);
+    assert!(live_bob.error.is_none());
+    let bob_q = live_bob.quota.expect("Bob official CLI quota must be returned");
+    let bob_official_ts = bob_q.checked_at;
+    let bob_key = agent_core::store::quota_snapshot_account_key(&bob_q);
+    assert_eq!(bob_q.account, "b***@example.com");
+    assert_eq!(bob_q.source, "官方 CLI");
+    assert_eq!(bob_q.source_kind, "live_query");
+    assert!((bob_q.windows[0].remaining_percent.unwrap() - 71.6).abs() < 1e-6);
+    assert_eq!(
+        store.active_quota_account_key("antigravity")?.as_deref(),
+        Some(bob_key.as_str())
+    );
+
+    // 2. Place Alice's 95.7% snapshot on disk captured 10 minutes earlier than Bob's official query.
+    let statusline_file = data_dir.join("antigravity_statusline.json");
+    let alice_ts = bob_official_ts - 600;
+    fs::write(
+        &statusline_file,
+        serde_json::json!({
+            "product": "antigravity",
+            "email": "alice@example.com",
+            "plan_tier": "Google AI Pro",
+            "captured_at": alice_ts,
+            "quota": {
+                "gemini-5h": { "remaining_fraction": 0.957, "reset_time": "2026-12-05T16:17:34Z" }
+            }
+        })
+        .to_string(),
+    )?;
+
+    // 3. Simulate CLI query failure -> must return Bob's 71.6%, keep DB active account = Bob,
+    //    preserve original official source & timestamp, and NOT write Alice into DB.
+    let fb_res = quota::refresh_antigravity_quota(
+        &store,
+        Some(&mock_agy_fail),
+        None,
+        &data_dir,
+        &home_dir,
+        std::time::Duration::from_secs(15),
+    )
+    .await?;
+    assert!(!fb_res.fresh);
+    assert!(fb_res.error.is_some());
+    let fb_q = fb_res.quota.expect("must fall back to Bob's official quota");
+    assert_eq!(fb_q.account, "b***@example.com");
+    assert_eq!(agent_core::store::quota_snapshot_account_key(&fb_q), bob_key);
+    assert!((fb_q.windows[0].remaining_percent.unwrap() - 71.6).abs() < 1e-6);
+    assert_eq!(fb_q.source, "官方 CLI");
+    assert_eq!(fb_q.source_kind, "live_query");
+    assert_eq!(fb_q.checked_at, bob_official_ts);
+
+    assert_eq!(
+        store.active_quota_account_key("antigravity")?.as_deref(),
+        Some(bob_key.as_str())
+    );
+    let persisted = store
+        .cached_quota_for("antigravity", None)?
+        .expect("Bob's cached quota must stay persisted");
+    assert_eq!(persisted.account, "b***@example.com");
+    assert!((persisted.windows[0].remaining_percent.unwrap() - 71.6).abs() < 1e-6);
+    assert_eq!(persisted.source, "官方 CLI");
+    assert_eq!(persisted.source_kind, "live_query");
+    assert_eq!(persisted.checked_at, bob_official_ts);
+    assert_eq!(
+        store.list_quota_snapshots("antigravity")?.len(),
+        1,
+        "stale Alice snapshot must not be written into DB during Bob fallback"
+    );
+
+    // Reopen DB and verify persistence a second time.
+    let reopened = Store::open(&db_path)?;
+    assert_eq!(
+        reopened.active_quota_account_key("antigravity")?.as_deref(),
+        Some(bob_key.as_str())
+    );
+    let reopened_q = reopened
+        .cached_quota_for("antigravity", None)?
+        .expect("reopened DB must keep Bob's official quota");
+    assert_eq!(reopened_q.account, "b***@example.com");
+    assert!((reopened_q.windows[0].remaining_percent.unwrap() - 71.6).abs() < 1e-6);
+    assert_eq!(reopened_q.source, "官方 CLI");
+    assert_eq!(reopened_q.source_kind, "live_query");
+    assert_eq!(reopened_q.checked_at, bob_official_ts);
+    assert_eq!(reopened.list_quota_snapshots("antigravity")?.len(), 1);
+
+    // 4. Legitimate newer switch to another account (Carol) with empty quota must switch
+    //    active account to Carol and return empty state without leaking Bob's 71.6%.
+    fs::write(
+        &statusline_file,
+        serde_json::json!({
+            "product": "antigravity",
+            "email": "carol@example.com",
+            "captured_at": bob_official_ts + 60,
+            "quota": {}
+        })
+        .to_string(),
+    )?;
+    let carol_id = quota::stable_account_id("antigravity", "carol@example.com").unwrap();
+    let carol_key = format!("id:{}", carol_id.to_ascii_lowercase());
+
+    let switch_res = quota::refresh_antigravity_quota(
+        &reopened,
+        Some(&mock_agy_fail),
+        None,
+        &data_dir,
+        &home_dir,
+        std::time::Duration::from_secs(15),
+    )
+    .await?;
+    assert!(!switch_res.fresh);
+    assert!(switch_res.error.is_some());
+    assert!(
+        switch_res.quota.is_none(),
+        "real switch to newer empty account must show empty state, never Bob's 71.6%"
+    );
+    assert_eq!(
+        reopened.active_quota_account_key("antigravity")?.as_deref(),
+        Some(carol_key.as_str())
+    );
+    assert!(reopened.cached_quota_for("antigravity", None)?.is_none());
+
+    let reopened_after_switch = Store::open(&db_path)?;
+    assert_eq!(
+        reopened_after_switch
+            .active_quota_account_key("antigravity")?
+            .as_deref(),
+        Some(carol_key.as_str())
+    );
+    assert!(
+        reopened_after_switch
+            .cached_quota_for("antigravity", None)?
+            .is_none()
+    );
+    // Bob's own row remains preserved under Bob's account key.
+    let bob_preserved = reopened_after_switch
+        .cached_quota_for("antigravity", bob_q.account_id.as_deref())?
+        .expect("Bob's isolated row must stay intact");
+    assert!((bob_preserved.windows[0].remaining_percent.unwrap() - 71.6).abs() < 1e-6);
+    assert_eq!(bob_preserved.source, "官方 CLI");
+    assert_eq!(bob_preserved.checked_at, bob_official_ts);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn antigravity_cli_failure_ignores_timestamp_less_same_account_file_with_newer_mtime_and_supports_first_time_local_snapshot()
+-> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::UNIX_EPOCH;
+
+    let dir = tempdir()?;
+    let mock_agy_bob = dir.path().join("agy-bob");
+    fs::write(
+        &mock_agy_bob,
+        r#"#!/bin/sh
+if [ "$1" = "usage" ] && [ "$2" = "--json" ]; then
+  cat <<'EOF'
+{"status":"SUCCESS","email":"bob@example.com","plan_tier":"Google AI Pro","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.716,"reset_time":"2026-12-05T16:17:34Z"}]}]}}}
+EOF
+  exit 0
+fi
+exit 2
+"#,
+    )?;
+    fs::set_permissions(&mock_agy_bob, fs::Permissions::from_mode(0o755))?;
+
+    let mock_agy_fail = dir.path().join("agy-fail");
+    fs::write(
+        &mock_agy_fail,
+        "#!/bin/sh\necho 'network connection failed' >&2\nexit 1\n",
+    )?;
+    fs::set_permissions(&mock_agy_fail, fs::Permissions::from_mode(0o755))?;
+
+    let bob_timestamp_less_json = serde_json::json!({
+        "product": "antigravity",
+        "email": "bob@example.com",
+        "plan_tier": "Google AI Pro",
+        "quota": {
+            "gemini-5h": { "remaining_fraction": 0.957, "reset_time": "2026-12-05T16:17:34Z" }
+        }
+    })
+    .to_string();
+    let bob_id = quota::stable_account_id("antigravity", "bob@example.com").unwrap();
+    let bob_key = format!("id:{}", bob_id.to_ascii_lowercase());
+
+    // Part A: First-time use without official cache still displays attributable local snapshot
+    // with its local source labeled.
+    {
+        let first_data = dir.path().join("first_data");
+        let first_home = dir.path().join("first_home");
+        fs::create_dir_all(&first_data)?;
+        fs::create_dir_all(&first_home)?;
+        let first_sl = first_data.join("antigravity_statusline.json");
+        fs::write(&first_sl, &bob_timestamp_less_json)?;
+
+        let (parsed_first, has_explicit_ts) = quota::read_antigravity_statusline_with_meta(&first_sl)?;
+        assert!(!has_explicit_ts, "fixture JSON must have no capture timestamp field");
+        let first_mtime = parsed_first.checked_at;
+
+        let first_db_path = first_data.join("first_time.sqlite");
+        let first_store = Store::open(&first_db_path)?;
+        first_store.settings(false, || {
+            vec![agent_core::discovery::Agent {
+                id: "antigravity".into(),
+                name: "Antigravity".into(),
+                status: "installed".into(),
+                binary: Some(mock_agy_fail.clone()),
+            }]
+        })?;
+        first_store.select(vec!["antigravity".into()])?;
+
+        let first_res = quota::refresh_antigravity_quota(
+            &first_store,
+            Some(&mock_agy_fail),
+            None,
+            &first_data,
+            &first_home,
+            std::time::Duration::from_secs(15),
+        )
+        .await?;
+        assert!(!first_res.fresh);
+        assert!(first_res.error.is_some());
+        let q = first_res
+            .quota
+            .expect("first-time user without official cache must see attributable local snapshot");
+        assert_eq!(q.account, "b***@example.com");
+        assert!((q.windows[0].remaining_percent.unwrap() - 95.7).abs() < 1e-6);
+        assert_eq!(q.source, "Antigravity CLI statusLine");
+        assert_eq!(q.source_kind, "local_snapshot");
+        assert_eq!(q.checked_at, first_mtime);
+        assert_eq!(
+            first_store.active_quota_account_key("antigravity")?.as_deref(),
+            Some(bob_key.as_str())
+        );
+
+        let reopened_first = Store::open(&first_db_path)?;
+        assert_eq!(
+            reopened_first.active_quota_account_key("antigravity")?.as_deref(),
+            Some(bob_key.as_str())
+        );
+        let persisted_first = reopened_first
+            .cached_quota_for("antigravity", None)?
+            .expect("first-time local snapshot must persist across reopen");
+        assert!((persisted_first.windows[0].remaining_percent.unwrap() - 95.7).abs() < 1e-6);
+        assert_eq!(persisted_first.source, "Antigravity CLI statusLine");
+        assert_eq!(persisted_first.source_kind, "local_snapshot");
+        assert_eq!(persisted_first.checked_at, first_mtime);
+    }
+
+    // Part B: Bob has confirmed official CLI quota (71.6%); rewriting Bob's timestamp-less 95.7%
+    // JSON verbatim so its real filesystem mtime > official checked_at MUST NOT overwrite official
+    // quota, source, or query time when CLI later fails.
+    let data_dir = dir.path().join("official_data");
+    let home_dir = dir.path().join("official_home");
+    fs::create_dir_all(&data_dir)?;
+    fs::create_dir_all(&home_dir)?;
+
+    let db_path = data_dir.join("monitor.sqlite");
+    let store = Store::open(&db_path)?;
+    store.settings(false, || {
+        vec![agent_core::discovery::Agent {
+            id: "antigravity".into(),
+            name: "Antigravity".into(),
+            status: "installed".into(),
+            binary: Some(mock_agy_bob.clone()),
+        }]
+    })?;
+    store.select(vec!["antigravity".into()])?;
+
+    let live_res = quota::refresh_antigravity_quota(
+        &store,
+        Some(&mock_agy_bob),
+        None,
+        &data_dir,
+        &home_dir,
+        std::time::Duration::from_secs(15),
+    )
+    .await?;
+    assert!(live_res.fresh);
+    assert!(live_res.error.is_none());
+    let bob_official = live_res.quota.expect("Bob official CLI quota");
+    let bob_official_ts = bob_official.checked_at;
+    assert_eq!(bob_official.account, "b***@example.com");
+    assert_eq!(bob_official.source, "官方 CLI");
+    assert_eq!(bob_official.source_kind, "live_query");
+    assert!((bob_official.windows[0].remaining_percent.unwrap() - 71.6).abs() < 1e-6);
+
+    // Genuinely write a timestamp-less file on disk and ensure real mtime > bob_official_ts.
+    let statusline_file = data_dir.join("antigravity_statusline.json");
+    let mut file_mtime_secs = 0i64;
+    for _ in 0..4 {
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        fs::write(&statusline_file, &bob_timestamp_less_json)?;
+        file_mtime_secs = fs::metadata(&statusline_file)?
+            .modified()?
+            .duration_since(UNIX_EPOCH)?
+            .as_secs() as i64;
+        if file_mtime_secs > bob_official_ts {
+            break;
+        }
+    }
+    assert!(
+        file_mtime_secs > bob_official_ts,
+        "real file mtime ({file_mtime_secs}) must be strictly later than official checked_at ({bob_official_ts})"
+    );
+    let (disk_parsed, disk_has_explicit_ts) =
+        quota::read_antigravity_statusline_with_meta(&statusline_file)?;
+    assert!(!disk_has_explicit_ts);
+    assert_eq!(disk_parsed.checked_at, file_mtime_secs);
+    assert!((disk_parsed.windows[0].remaining_percent.unwrap() - 95.7).abs() < 1e-6);
+
+    // Simulate CLI failure -> both API result and persisted DB must retain Bob's 71.6%,
+    // official source "官方 CLI", and original bob_official_ts.
+    let fb_res = quota::refresh_antigravity_quota(
+        &store,
+        Some(&mock_agy_fail),
+        None,
+        &data_dir,
+        &home_dir,
+        std::time::Duration::from_secs(15),
+    )
+    .await?;
+    assert!(!fb_res.fresh);
+    assert!(fb_res.error.is_some());
+    let fb_q = fb_res.quota.expect("must keep Bob's official CLI quota");
+    assert_eq!(fb_q.account, "b***@example.com");
+    assert!((fb_q.windows[0].remaining_percent.unwrap() - 71.6).abs() < 1e-6);
+    assert_eq!(fb_q.source, "官方 CLI");
+    assert_eq!(fb_q.source_kind, "live_query");
+    assert_eq!(fb_q.checked_at, bob_official_ts);
+
+    assert_eq!(
+        store.active_quota_account_key("antigravity")?.as_deref(),
+        Some(bob_key.as_str())
+    );
+    let persisted = store
+        .cached_quota_for("antigravity", None)?
+        .expect("DB must preserve Bob's official quota");
+    assert_eq!(persisted.account, "b***@example.com");
+    assert!((persisted.windows[0].remaining_percent.unwrap() - 71.6).abs() < 1e-6);
+    assert_eq!(persisted.source, "官方 CLI");
+    assert_eq!(persisted.source_kind, "live_query");
+    assert_eq!(persisted.checked_at, bob_official_ts);
+
+    // Reopen DB and verify active account, quota value, source, and timestamp again.
+    let reopened = Store::open(&db_path)?;
+    assert_eq!(
+        reopened.active_quota_account_key("antigravity")?.as_deref(),
+        Some(bob_key.as_str())
+    );
+    let reopened_q = reopened
+        .cached_quota_for("antigravity", None)?
+        .expect("reopened DB must preserve Bob's official quota");
+    assert_eq!(reopened_q.account, "b***@example.com");
+    assert!((reopened_q.windows[0].remaining_percent.unwrap() - 71.6).abs() < 1e-6);
+    assert_eq!(reopened_q.source, "官方 CLI");
+    assert_eq!(reopened_q.source_kind, "live_query");
+    assert_eq!(reopened_q.checked_at, bob_official_ts);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore]
+async fn live_real_agy_cli_matches_direct_agy_usage_json() -> anyhow::Result<()> {
+    let agy = std::path::PathBuf::from("/Users/zhengweisong/.local/bin/agy");
+    anyhow::ensure!(agy.is_file(), "real agy CLI not found at {}", agy.display());
+
+    let dir = tempdir()?;
+    let data_dir = dir.path().join("data");
+    let home_dir = dir.path().join("home");
+    fs::create_dir_all(&data_dir)?;
+    fs::create_dir_all(&home_dir)?;
+
+    let store = Store::open(&data_dir.join("monitor.sqlite"))?;
+    store.settings(false, || {
+        vec![agent_core::discovery::Agent {
+            id: "antigravity".into(),
+            name: "Antigravity".into(),
+            status: "installed".into(),
+            binary: Some(agy.clone()),
+        }]
+    })?;
+    store.select(vec!["antigravity".into()])?;
+
+    // Run direct `agy usage --json` and `refresh_antigravity_quota` back-to-back in the same minute.
+    let raw_out = std::process::Command::new(&agy)
+        .args(["usage", "--json"])
+        .output()?;
+    anyhow::ensure!(raw_out.status.success(), "direct agy usage --json failed");
+    let raw_json: serde_json::Value = serde_json::from_slice(&raw_out.stdout)?;
+    let direct_q = quota::parse_antigravity_cli_usage_value(&raw_json, chrono::Utc::now().timestamp())?;
+
+    let app_res = quota::refresh_antigravity_quota(
+        &store,
+        Some(&agy),
+        None,
+        &data_dir,
+        &home_dir,
+        std::time::Duration::from_secs(25),
+    )
+    .await?;
+    assert!(app_res.fresh, "real CLI refresh fell back: {:?}", app_res.error);
+    assert!(app_res.error.is_none());
+    let app_q = app_res.quota.expect("app live quota");
+    assert_eq!(app_q.source, "官方 CLI");
+    assert_eq!(app_q.source_kind, "live_query");
+    assert_eq!(direct_q.windows.len(), app_q.windows.len());
+    for (dw, aw) in direct_q.windows.iter().zip(app_q.windows.iter()) {
+        assert_eq!(dw.pool, aw.pool);
+        assert_eq!(dw.reset, aw.reset);
+        let diff = (dw.remaining_percent.unwrap() - aw.remaining_percent.unwrap()).abs();
+        assert!(diff < 2.0, "pool {} diverged: direct={:?} app={:?}", dw.pool, dw.remaining_percent, aw.remaining_percent);
+        println!(
+            "LIVE_MATCH pool={} direct_pct={:.2}% app_pct={:.2}% reset={:?}",
+            dw.pool,
+            dw.remaining_percent.unwrap(),
+            aw.remaining_percent.unwrap(),
+            aw.reset
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn statusline_refreshes_changed_local_quota_and_preserves_named_account() -> anyhow::Result<()>
+{
+    use std::time::UNIX_EPOCH;
+
+    for cli_unavailable in [false, true] {
+        let dir = tempdir()?;
+        let root = dir.path();
+        let db = root.join("monitor.sqlite");
+        let store = Store::open(&db)?;
+        store.settings(false, || vec![agent("antigravity", "installed")])?;
+        store.select(vec!["antigravity".into()])?;
+        let missing_cli = root.join("missing-agy");
+        let binary = cli_unavailable.then_some(missing_cli.as_path());
+        let file = root.join("antigravity_statusline.json");
+        let refresh = || {
+            quota::refresh_antigravity_quota(
+                &store,
+                binary,
+                Some(&file),
+                root,
+                root,
+                Duration::from_secs(1),
+            )
+        };
+        let write = |payload: &serde_json::Value, ts| -> anyhow::Result<()> {
+            fs::write(&file, payload.to_string())?;
+            fs::File::open(&file)?.set_modified(UNIX_EPOCH + Duration::from_secs(ts))?;
+            Ok(())
+        };
+        let mut local = json!({
+            "email":"bob@example.org",
+            "quota":{"gemini-5h":{"remaining_fraction":0.957, "reset_in_seconds":120}}
+        });
+        write(&local, 1000)?;
+        let first = refresh().await?.quota.unwrap();
+        assert_eq!(first.checked_at, 1000);
+        write(&local, 1010)?;
+        assert_eq!(refresh().await?.quota.unwrap(), first);
+        local["quota"]["gemini-5h"]["remaining_fraction"] = json!(0.716);
+        write(&local, 1020)?;
+        let changed = refresh().await?.quota.unwrap();
+        assert_eq!(changed.checked_at, 1020);
+        assert_eq!(changed.source_kind, "local_snapshot");
+        assert!((changed.windows[0].remaining_percent.unwrap() - 71.6).abs() < 1e-8);
+        assert_eq!(changed.windows[0].reset, Some(1140));
+        let saved = Store::open(&db)?
+            .cached_quota_for("antigravity", None)?
+            .unwrap();
+        assert_eq!(saved.checked_at, changed.checked_at);
+        assert_eq!(saved.account_id, changed.account_id);
+        assert_eq!(
+            saved.windows[0].remaining_percent,
+            changed.windows[0].remaining_percent
+        );
+        write(&local, 1025)?;
+        assert_eq!(refresh().await?.quota.unwrap(), saved);
+
+        let live = quota::parse_antigravity_cli_usage_value(
+            &json!({
+                "email":"bob@example.org", "command":{"data":{"groups":[{"buckets":[
+                    {"id":"gemini-5h","remaining_fraction":0.73}
+                ]}]}}
+            }),
+            1030,
+        )?;
+        store.merge_quota_for("antigravity", &live)?;
+        let key = store.active_quota_account_key("antigravity")?;
+        for captured_at in [None, Some(1050)] {
+            let mut anon = local.clone();
+            anon.as_object_mut().unwrap().remove("email");
+            if let Some(ts) = captured_at {
+                anon["captured_at"] = json!(ts);
+            }
+            write(&anon, 1060)?;
+            assert_eq!(refresh().await?.quota.unwrap(), live);
+            let reopened = Store::open(&db)?;
+            assert_eq!(reopened.active_quota_account_key("antigravity")?, key);
+            assert_eq!(
+                reopened.list_quota_snapshots("antigravity")?,
+                vec![live.clone()]
+            );
+        }
+    }
+    Ok(())
+}
