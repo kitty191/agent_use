@@ -99,6 +99,21 @@ pub struct Agent {
     pub binary: Option<PathBuf>,
 }
 
+pub fn log_roots(id: &str, home: &Path) -> Vec<PathBuf> {
+    match id {
+        "antigravity" => {
+            if let Some(custom) = env::var_os("ANTIGRAVITY_HOME").filter(|v| !v.is_empty()) {
+                return vec![PathBuf::from(custom).join("brain")];
+            }
+            vec![
+                home.join(".gemini/antigravity/brain"),
+                home.join(".gemini/antigravity-cli/brain"),
+            ]
+        }
+        _ => log_root(id, home).into_iter().collect(),
+    }
+}
+
 pub fn log_root(id: &str, home: &Path) -> Option<PathBuf> {
     match id {
         "codex" => Some(
@@ -176,7 +191,7 @@ pub fn scan(home: &Path) -> Vec<Agent> {
                     && [PathBuf::from("/Applications"), home.join("Applications")]
                         .iter()
                         .any(|p| p.join(&app).is_dir()));
-            let history = log_root(rule.id, home).is_some_and(|p| p.is_dir())
+            let history = log_roots(rule.id, home).iter().any(|p| p.is_dir())
                 || (!rule.history.is_empty() && home.join(rule.history).is_dir());
             let status = if installed {
                 "installed"

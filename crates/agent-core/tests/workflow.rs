@@ -3821,3 +3821,92 @@ fn snapshot_path_follows_symlink_before_parent_component() -> anyhow::Result<()>
     assert!(!launch.join("new").exists());
     Ok(())
 }
+
+#[test]
+fn antigravity_multi_root_collects_both_desktop_and_cli_brain_directories() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let home = dir.path().join("home");
+    let desktop_conv = home.join(".gemini/antigravity/brain/conv-desktop/.system_generated/logs");
+    let cli_conv = home.join(".gemini/antigravity-cli/brain/conv-cli/.system_generated/logs");
+    fs::create_dir_all(&desktop_conv)?;
+    fs::create_dir_all(&cli_conv)?;
+
+    let now_iso = chrono::Utc::now().to_rfc3339();
+    fs::write(
+        desktop_conv.join("transcript.jsonl"),
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": now_iso,
+                "input_tokens": 1000,
+                "cache_read_tokens": 200,
+                "output_tokens": 50
+            })
+        ),
+    )?;
+    fs::write(
+        cli_conv.join("transcript.jsonl"),
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": now_iso,
+                "input_tokens": 2000,
+                "cache_read_tokens": 300,
+                "output_tokens": 100
+            })
+        ),
+    )?;
+
+    let store = Store::open(&dir.path().join("monitor.sqlite"))?;
+    store.settings(false, || {
+        vec![agent_core::discovery::Agent {
+            id: "antigravity".into(),
+            name: "Antigravity".into(),
+            status: "installed".into(),
+            binary: None,
+        }]
+    })?;
+    store.select(vec!["antigravity".into()])?;
+
+    let roots = vec![
+        home.join(".gemini/antigravity/brain"),
+        home.join(".gemini/antigravity-cli/brain"),
+    ];
+    let mut monitor = usage::MultiMonitor::default();
+    let u = monitor.update(&store, "antigravity", &roots)?;
+    assert_eq!(u.status, usage::SourceStatus::Active);
+    assert_eq!(u.today, Some(1250 + 2400));
+    assert_eq!(u.today_complete_steps, 2);
+
+    // Incremental write to CLI transcript updates totals cleanly without double-counting desktop.
+    use std::io::Write;
+    let mut f = fs::OpenOptions::new()
+        .append(true)
+        .open(cli_conv.join("transcript.jsonl"))?;
+    writeln!(
+        f,
+        "{}",
+        serde_json::json!({
+            "step_index": 2,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": chrono::Utc::now().to_rfc3339(),
+            "input_tokens": 400,
+            "cache_read_tokens": 0,
+            "output_tokens": 100
+        })
+    )?;
+    let u2 = monitor.update(&store, "antigravity", &roots)?;
+    assert_eq!(u2.today, Some(1250 + 2400 + 500));
+    assert_eq!(u2.today_complete_steps, 3);
+    Ok(())
+}

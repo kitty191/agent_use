@@ -214,22 +214,64 @@ function windowRemainingPercent(w: WindowData): number | null {
   return null;
 }
 
+function formatKnownPoolTitle(pool: string): string | null {
+  switch (pool.trim().toLowerCase()) {
+    case "gemini-weekly":
+      return "Gemini 每周额度";
+    case "gemini-5h":
+      return "Gemini 5小时额度";
+    case "3p-weekly":
+      return "第三方 每周额度";
+    case "3p-5h":
+      return "第三方 5小时额度";
+    default:
+      return null;
+  }
+}
+
+function formatKnownPoolPill(pool: string): string | null {
+  switch (pool.trim().toLowerCase()) {
+    case "gemini-weekly":
+      return "Gemini 周";
+    case "gemini-5h":
+      return "Gemini 5h";
+    case "3p-weekly":
+      return "3P 周";
+    case "3p-5h":
+      return "3P 5h";
+    default:
+      return null;
+  }
+}
+
 function windowTitle(w: WindowData): string {
   if (w.label) return w.label;
-  if (!w.minutes) return "额度窗口";
-  if (w.minutes === 10080) return "每周额度";
-  if (w.minutes % 1440 === 0) return `${w.minutes / 1440}天额度`;
-  if (w.minutes % 60 === 0) return `${w.minutes / 60}小时额度`;
-  return `${w.minutes}分钟额度`;
+  const known = formatKnownPoolTitle(w.pool);
+  if (known) return known;
+  if (w.minutes) {
+    if (w.minutes === 10080) return "每周额度";
+    if (w.minutes % 1440 === 0) return `${w.minutes / 1440}天额度`;
+    if (w.minutes % 60 === 0) return `${w.minutes / 60}小时额度`;
+    return `${w.minutes}分钟额度`;
+  }
+  const pool = w.pool?.trim();
+  if (pool && pool.toLowerCase() !== "codex") return pool;
+  return "额度窗口";
 }
 
 function windowPillTitle(w: WindowData): string {
-  if (w.label) return w.label.length > 6 ? w.label.slice(0, 6) : w.label;
-  if (!w.minutes) return "额度";
-  if (w.minutes === 10080) return "周额度";
-  if (w.minutes % 1440 === 0) return `${w.minutes / 1440}天额度`;
-  if (w.minutes % 60 === 0) return `${w.minutes / 60}h额度`;
-  return `${w.minutes}m额度`;
+  if (w.label) return w.label.length > 10 ? w.label.slice(0, 10) : w.label;
+  const known = formatKnownPoolPill(w.pool);
+  if (known) return known;
+  if (w.minutes) {
+    if (w.minutes === 10080) return "周额度";
+    if (w.minutes % 1440 === 0) return `${w.minutes / 1440}天`;
+    if (w.minutes % 60 === 0) return `${w.minutes / 60}h额度`;
+    return `${w.minutes}m`;
+  }
+  const pool = w.pool?.trim();
+  if (pool && pool.toLowerCase() !== "codex") return pool;
+  return "额度";
 }
 
 function formatResetShort(seconds: number): string {
@@ -258,18 +300,31 @@ function quotaTone(remaining: number): "healthy" | "warn" | "danger" {
   return "healthy";
 }
 
+function windowPriorityScore(w: WindowData): number {
+  const rem = windowRemainingPercent(w);
+  const idText = `${w.label ?? ""} ${w.pool ?? ""}`;
+  let score = 0;
+  if (!w.disabled) score += 1000;
+  if (w.reset != null) score += 200;
+  if (rem != null && rem < 100) score += 100;
+  if (w.minutes === 10080 || /周|week/i.test(idText)) score += 50;
+  if (/gemini|codex/i.test(idText)) score += 10;
+  if (w.minutes) score += Math.min(20, Math.floor(w.minutes / 600));
+  return score;
+}
+
 function pickDefaultWindowIndex(windows: WindowData[]): number {
   if (windows.length <= 1) return 0;
-  const weeklyIdx = windows.findIndex(
-    (w) => w.minutes === 10080 || (w.label && /周|week/i.test(w.label)),
-  );
-  if (weeklyIdx >= 0) return weeklyIdx;
-  const longestIdx = windows.reduce(
-    (best, w, idx) =>
-      (w.minutes ?? 0) > (windows[best].minutes ?? 0) ? idx : best,
-    0,
-  );
-  return longestIdx;
+  let bestIdx = 0;
+  let bestScore = -1;
+  windows.forEach((w, idx) => {
+    const score = windowPriorityScore(w);
+    if (score > bestScore) {
+      bestScore = score;
+      bestIdx = idx;
+    }
+  });
+  return bestIdx;
 }
 
 function formatParts(parts: TokenParts | null): string {
@@ -1983,38 +2038,13 @@ function App() {
                         <div className="hero-left">
                           {/* Quota Window Header */}
                           <div className="quota-head-row">
-                            <div className="quota-win-switcher">
-                              <span className="quota-win-title">
-                                {activeWin
-                                  ? windowTitle(activeWin)
-                                  : supportsQuota(activeAgent.id)
-                                    ? "账号额度"
-                                    : "本地 Token 用量"}
-                              </span>
-                              {windows.length > 1 && (
-                                <div className="win-dots">
-                                  {windows.map((w, idx) => (
-                                    <button
-                                      key={`${w.pool}-${idx}`}
-                                      type="button"
-                                      className={
-                                        idx === winIdx
-                                          ? "win-chip active"
-                                          : "win-chip"
-                                      }
-                                      onClick={() =>
-                                        setSelectedWindowByProvider((prev) => ({
-                                          ...prev,
-                                          [activeAgent.id]: idx,
-                                        }))
-                                      }
-                                    >
-                                      {windowPillTitle(w)}
-                                    </button>
-                                  ))}
-                                </div>
-                              )}
-                            </div>
+                            <span className="quota-win-title">
+                              {activeWin
+                                ? windowTitle(activeWin)
+                                : supportsQuota(activeAgent.id)
+                                  ? "账号额度"
+                                  : "本地 Token 用量"}
+                            </span>
                             <span
                               className="quota-reset-text"
                               title={
@@ -2028,7 +2058,9 @@ function App() {
                                 : activeQuotaState?.busy
                                   ? "查询中…"
                                   : activeWin
-                                    ? "重置时间未知"
+                                    ? remPct === 100
+                                      ? "满额 · 未开始计时"
+                                      : "重置时间未知"
                                     : ""}
                             </span>
                           </div>
@@ -2074,6 +2106,54 @@ function App() {
                                   <span className="neon-end-dot" aria-hidden="true" />
                                 )}
                               </div>
+
+                              {windows.length > 1 && (
+                                <div className="win-dots-row" role="tablist" aria-label="额度池切换">
+                                  {windows
+                                    .map((w, idx) => ({ w, idx }))
+                                    .sort(
+                                      (a, b) =>
+                                        windowPriorityScore(b.w) -
+                                        windowPriorityScore(a.w),
+                                    )
+                                    .map(({ w, idx }) => {
+                                      const wRem = windowRemainingPercent(w);
+                                      return (
+                                        <button
+                                          key={`${w.pool}-${idx}`}
+                                          type="button"
+                                          role="tab"
+                                          aria-selected={idx === winIdx}
+                                          className={
+                                            idx === winIdx
+                                              ? "win-chip active"
+                                              : "win-chip"
+                                          }
+                                          title={
+                                            wRem != null
+                                              ? `${windowTitle(w)} (${w.pool}) · 剩余 ${formatPercent(wRem)}%`
+                                              : `${windowTitle(w)} (${w.pool})`
+                                          }
+                                          onClick={() =>
+                                            setSelectedWindowByProvider(
+                                              (prev) => ({
+                                                ...prev,
+                                                [activeAgent.id]: idx,
+                                              }),
+                                            )
+                                          }
+                                        >
+                                          <span>{windowPillTitle(w)}</span>
+                                          {wRem != null && (
+                                            <span className="win-chip-pct">
+                                              {formatPercent(wRem)}%
+                                            </span>
+                                          )}
+                                        </button>
+                                      );
+                                    })}
+                                </div>
+                              )}
 
                               {activeWin.models && activeWin.models.length > 0 && (
                                 <div className="inline-model-tags">

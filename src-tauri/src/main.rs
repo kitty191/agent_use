@@ -17,7 +17,7 @@ struct App {
     data_dir: PathBuf,
     explicit_statusline_path: Option<PathBuf>,
     querying: Mutex<HashSet<String>>,
-    monitors: Mutex<HashMap<String, Arc<Mutex<usage::Monitor>>>>,
+    monitors: Mutex<HashMap<String, Arc<Mutex<usage::MultiMonitor>>>>,
     expanded_size: Mutex<(f64, f64)>,
 }
 
@@ -195,12 +195,15 @@ async fn local_usage(app: State<'_, App>, id: String) -> Result<usage::Usage, St
         monitors.entry(id.clone()).or_default().clone()
     };
     let db = Arc::clone(&app.db);
-    let root = discovery::log_root(&id, &app.home).ok_or("缺少用量来源")?;
+    let roots = discovery::log_roots(&id, &app.home);
+    if roots.is_empty() {
+        return Err("缺少用量来源".into());
+    }
     tauri::async_runtime::spawn_blocking(move || {
         monitor
             .lock()
             .map_err(|e| e.to_string())?
-            .update(&db, &id, &root)
+            .update(&db, &id, &roots)
             .map_err(|e| e.to_string())
     })
     .await

@@ -463,6 +463,76 @@ impl Monitor {
     }
 }
 
+#[derive(Default)]
+pub struct MultiMonitor {
+    roots: BTreeMap<PathBuf, Monitor>,
+}
+
+impl MultiMonitor {
+    pub fn update(&mut self, store: &Store, id: &str, roots: &[PathBuf]) -> Result<Usage> {
+        store.enabled_agent(id)?;
+        if roots.is_empty() {
+            bail!("缺少用量来源");
+        }
+        if roots.len() == 1 {
+            let root = &roots[0];
+            self.roots.retain(|k, _| k == root);
+            return self
+                .roots
+                .entry(root.clone())
+                .or_default()
+                .update(store, id, root);
+        }
+        let wanted: BTreeSet<&PathBuf> = roots.iter().collect();
+        self.roots.retain(|k, _| wanted.contains(k));
+
+        let mut any_active = false;
+        let mut total_unreadable = 0usize;
+        let mut first_err: Option<anyhow::Error> = None;
+        let mut first_warning: Option<String> = None;
+
+        for root in roots {
+            let mon = self.roots.entry(root.clone()).or_default();
+            match mon.update(store, id, root) {
+                Ok(u) => match u.status {
+                    SourceStatus::Active => any_active = true,
+                    SourceStatus::Partial => {
+                        any_active = true;
+                        total_unreadable = total_unreadable.saturating_add(u.unreadable_files);
+                        if first_warning.is_none() {
+                            first_warning = u.warning;
+                        }
+                    }
+                    SourceStatus::Waiting => {}
+                },
+                Err(err) => {
+                    total_unreadable = total_unreadable.saturating_add(1);
+                    if first_warning.is_none() {
+                        first_warning = Some(err.to_string());
+                    }
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        if any_active {
+            if total_unreadable > 0 {
+                let msg = first_warning.unwrap_or_else(|| {
+                    format!("有 {total_unreadable} 份会话日志不可读，当前统计可能遗漏部分用量")
+                });
+                return totals(store, id, SourceStatus::Partial, total_unreadable, Some(msg));
+            }
+            return totals(store, id, SourceStatus::Active, 0, None);
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        totals(store, id, SourceStatus::Waiting, 0, None)
+    }
+}
+
 pub fn saved_totals(store: &Store, id: &str) -> Result<Usage> {
     totals(store, id, SourceStatus::Waiting, 0, None)
 }
