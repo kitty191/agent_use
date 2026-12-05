@@ -18,6 +18,7 @@ struct App {
     explicit_statusline_path: Option<PathBuf>,
     querying: Mutex<HashSet<String>>,
     monitors: Mutex<HashMap<String, Arc<Mutex<usage::Monitor>>>>,
+    expanded_size: Mutex<(f64, f64)>,
 }
 
 #[tauri::command]
@@ -229,6 +230,65 @@ fn usage_history(
     .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+fn dashboard_stats(
+    app: State<App>,
+    provider: Option<String>,
+) -> Result<history::DashboardStats, String> {
+    history::dashboard_stats(&app.db, provider.as_deref()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_always_on_top(window: tauri::Window, pinned: bool) -> Result<(), String> {
+    window.set_always_on_top(pinned).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_compact_mode(
+    window: tauri::Window,
+    app: State<App>,
+    compact: bool,
+) -> Result<(), String> {
+    use tauri::{LogicalSize, Size};
+    if compact {
+        if let (Ok(outer), Ok(scale)) = (window.inner_size(), window.scale_factor()) {
+            let w = outer.width as f64 / scale;
+            let h = outer.height as f64 / scale;
+            if w >= 500.0 && h >= 500.0 {
+                if let Ok(mut saved) = app.expanded_size.lock() {
+                    *saved = (w, h);
+                }
+            }
+        }
+        let _ = window.set_min_size(Some(Size::Logical(LogicalSize::new(260.0, 56.0))));
+        let _ = window.set_resizable(false);
+        window
+            .set_size(Size::Logical(LogicalSize::new(360.0, 62.0)))
+            .map_err(|e| e.to_string())
+    } else {
+        let (w, h) = app
+            .expanded_size
+            .lock()
+            .map(|s| *s)
+            .unwrap_or((660.0, 776.0));
+        let _ = window.set_resizable(true);
+        let _ = window.set_min_size(Some(Size::Logical(LogicalSize::new(540.0, 640.0))));
+        window
+            .set_size(Size::Logical(LogicalSize::new(w, h)))
+            .map_err(|e| e.to_string())
+    }
+}
+
+#[tauri::command]
+fn start_window_drag(window: tauri::Window) -> Result<(), String> {
+    window.start_dragging().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn close_window(window: tauri::Window) -> Result<(), String> {
+    window.close().map_err(|e| e.to_string())
+}
+
 fn main() {
     tauri::Builder::default()
         .setup(|app| {
@@ -255,6 +315,7 @@ fn main() {
                 explicit_statusline_path,
                 querying: Mutex::default(),
                 monitors: Mutex::default(),
+                expanded_size: Mutex::new((660.0, 776.0)),
             });
             Ok(())
         })
@@ -268,7 +329,12 @@ fn main() {
             refresh_provider_quota,
             saved_usage,
             local_usage,
-            usage_history
+            usage_history,
+            dashboard_stats,
+            set_always_on_top,
+            set_compact_mode,
+            start_window_drag,
+            close_window
         ])
         .run(tauri::generate_context!())
         .expect("启动 Agent Use 失败");

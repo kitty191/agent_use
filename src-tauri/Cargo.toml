@@ -5,7 +5,7 @@ edition = "2021"
 
 [dependencies]
 agent-core = { path = "../crates/agent-core" }
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["macos-private-api"] }
 
 
 [build-dependencies]

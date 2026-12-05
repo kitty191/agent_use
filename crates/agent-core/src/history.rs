@@ -713,6 +713,171 @@ fn query_page_on_tx<Tz: TimeZone>(
     })
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct DailyActivityPoint {
+    pub date: String,
+    pub month: u32,
+    pub weekday: u32,
+    pub is_today: bool,
+    pub is_future: bool,
+    pub tokens: i64,
+    pub verified_steps: i64,
+    pub incomplete_steps: i64,
+    pub legacy_steps: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DashboardStats {
+    pub provider: Option<String>,
+    pub tokens_1d: Option<i64>,
+    pub steps_1d: i64,
+    pub incomplete_steps_1d: i64,
+    pub legacy_steps_1d: i64,
+    pub tokens_30d: Option<i64>,
+    pub steps_30d: i64,
+    pub tokens_total: Option<i64>,
+    pub steps_total: i64,
+    pub incomplete_steps_total: i64,
+    pub legacy_steps_total: i64,
+    pub daily_30d: Vec<DailyActivityPoint>,
+    pub heatmap: Vec<DailyActivityPoint>,
+    pub heatmap_prior_tokens: i64,
+}
+
+pub fn dashboard_stats(store: &Store, provider: Option<&str>) -> Result<DashboardStats> {
+    let today = Local::now().date_naive();
+    dashboard_stats_with_tz(store, provider, today, &Local)
+}
+
+pub fn dashboard_stats_with_tz<Tz: TimeZone>(
+    store: &Store,
+    provider: Option<&str>,
+    today: NaiveDate,
+    tz: &Tz,
+) -> Result<DashboardStats> {
+    let mut db = store.connect()?;
+    db.pragma_update(None, "query_only", true)?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+
+    let filter = provider.filter(|p| !p.is_empty() && *p != "all");
+    let current_mon = week_monday(today);
+    let heatmap_weeks: i64 = 32;
+    let heatmap_start = current_mon - Duration::days((heatmap_weeks - 1) * 7);
+    let heatmap_end = current_mon + Duration::days(6);
+    let day30_start = today - Duration::days(29);
+    let grid_start = heatmap_start.min(day30_start);
+    let grid_end = heatmap_end.max(today);
+
+    let specs = build_day_specs(grid_start, grid_end, today, tz)?;
+    let grid_start_sec = specs.first().map(|s| s.start_sec).unwrap_or(0);
+    let grid_end_sec = specs.last().map(|s| s.end_sec).unwrap_or(0);
+    let today_start_sec = local_day_start_sec(today, tz)?;
+    let tomorrow_start_sec =
+        local_day_start_sec(today.succ_opt().context("日期溢出")?, tz)?;
+    let day30_start_sec = local_day_start_sec(day30_start, tz)?;
+    let heatmap_start_sec = local_day_start_sec(heatmap_start, tz)?;
+
+    let mut per_day: Vec<Accumulator> = vec![Accumulator::default(); specs.len()];
+    let mut acc_1d = Accumulator::default();
+    let mut acc_30d = Accumulator::default();
+    let mut acc_total = Accumulator::default();
+    let mut heatmap_prior_tokens: i64 = 0;
+
+    let mut process = |at: i64, tokens: i64, complete: i64, legacy: i64| {
+        acc_total.add_row(tokens, complete, None, None, None, legacy);
+        if at >= today_start_sec && at < tomorrow_start_sec {
+            acc_1d.add_row(tokens, complete, None, None, None, legacy);
+        }
+        if at >= day30_start_sec && at < tomorrow_start_sec {
+            acc_30d.add_row(tokens, complete, None, None, None, legacy);
+        }
+        if at < heatmap_start_sec && legacy == 0 && complete == 1 {
+            heatmap_prior_tokens = heatmap_prior_tokens.saturating_add(tokens);
+        }
+        if at >= grid_start_sec && at < grid_end_sec {
+            let idx = specs.partition_point(|s| s.start_sec <= at);
+            if idx > 0 {
+                let b = idx - 1;
+                if at < specs[b].end_sec {
+                    per_day[b].add_row(tokens, complete, None, None, None, legacy);
+                }
+            }
+        }
+    };
+
+    if let Some(p) = filter {
+        let mut stmt = tx.prepare(
+            "SELECT at, tokens, complete, legacy FROM usage WHERE provider=?1",
+        )?;
+        let rows = stmt.query_map([p], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (at, tokens, complete, legacy) = row?;
+            process(at, tokens, complete, legacy);
+        }
+    } else {
+        let mut stmt = tx.prepare("SELECT at, tokens, complete, legacy FROM usage")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (at, tokens, complete, legacy) = row?;
+            process(at, tokens, complete, legacy);
+        }
+    }
+
+    let make_point = |spec: &BucketSpec, acc: &Accumulator| DailyActivityPoint {
+        date: spec.key.clone(),
+        month: spec.start_date.month(),
+        weekday: spec.start_date.weekday().num_days_from_monday(),
+        is_today: spec.start_date == today,
+        is_future: spec.start_date > today,
+        tokens: acc.verified_tokens,
+        verified_steps: acc.verified_steps,
+        incomplete_steps: acc.incomplete_steps,
+        legacy_steps: acc.legacy_steps,
+    };
+
+    let mut daily_30d = Vec::with_capacity(30);
+    let mut heatmap = Vec::with_capacity((heatmap_weeks * 7) as usize);
+    for (spec, acc) in specs.iter().zip(per_day.iter()) {
+        if spec.start_date >= day30_start && spec.start_date <= today {
+            daily_30d.push(make_point(spec, acc));
+        }
+        if spec.start_date >= heatmap_start && spec.start_date <= heatmap_end {
+            heatmap.push(make_point(spec, acc));
+        }
+    }
+
+    Ok(DashboardStats {
+        provider: filter.map(String::from),
+        tokens_1d: acc_1d.verified_tokens(),
+        steps_1d: acc_1d.verified_steps,
+        incomplete_steps_1d: acc_1d.incomplete_steps,
+        legacy_steps_1d: acc_1d.legacy_steps,
+        tokens_30d: acc_30d.verified_tokens(),
+        steps_30d: acc_30d.verified_steps,
+        tokens_total: acc_total.verified_tokens(),
+        steps_total: acc_total.verified_steps,
+        incomplete_steps_total: acc_total.incomplete_steps,
+        legacy_steps_total: acc_total.legacy_steps,
+        daily_30d,
+        heatmap,
+        heatmap_prior_tokens,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -798,6 +963,59 @@ mod tests {
         assert_eq!(page2.summary.verified_tokens, Some(550));
         assert_eq!(parent_nov2.verified_tokens, Some(550));
         assert_eq!(drill2.summary.verified_tokens, Some(550));
+        Ok(())
+    }
+
+    #[test]
+    fn dashboard_stats_computes_1d_30d_total_and_heatmap_windows() -> Result<()> {
+        let tz = FixedOffset::east_opt(8 * 3600).unwrap();
+        let dir = tempdir()?;
+        let store = Store::open(&dir.path().join("monitor.sqlite"))?;
+        let today = NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
+
+        let ts_today =
+            chrono::DateTime::parse_from_rfc3339("2026-12-05T10:00:00+08:00")?.timestamp();
+        let ts_10d =
+            chrono::DateTime::parse_from_rfc3339("2026-11-25T15:00:00+08:00")?.timestamp();
+        let ts_old =
+            chrono::DateTime::parse_from_rfc3339("2026-01-10T12:00:00+08:00")?.timestamp();
+
+        let conn = store.connect()?;
+        conn.execute(
+            "INSERT INTO usage(provider,session,response,at,tokens,at_ns,complete,legacy)
+             VALUES('codex','s1','r1',?1,1200,?2,1,0)",
+            params![ts_today, ts_today * 1_000_000_000],
+        )?;
+        conn.execute(
+            "INSERT INTO usage(provider,session,response,at,tokens,at_ns,complete,legacy)
+             VALUES('codex','s1','r2',?1,3400,?2,1,0)",
+            params![ts_10d, ts_10d * 1_000_000_000],
+        )?;
+        conn.execute(
+            "INSERT INTO usage(provider,session,response,at,tokens,at_ns,complete,legacy)
+             VALUES('codex','s1','r3',?1,5000,?2,1,0)",
+            params![ts_old, ts_old * 1_000_000_000],
+        )?;
+        conn.execute(
+            "INSERT INTO usage(provider,session,response,at,tokens,at_ns,complete,legacy)
+             VALUES('antigravity','s2','r1',?1,800,?2,1,0)",
+            params![ts_today, ts_today * 1_000_000_000],
+        )?;
+
+        let codex = dashboard_stats_with_tz(&store, Some("codex"), today, &tz)?;
+        assert_eq!(codex.tokens_1d, Some(1200));
+        assert_eq!(codex.tokens_30d, Some(4600));
+        assert_eq!(codex.tokens_total, Some(9600));
+        assert_eq!(codex.heatmap_prior_tokens, 5000);
+        assert_eq!(codex.daily_30d.len(), 30);
+        assert_eq!(codex.heatmap.len(), 32 * 7);
+        assert_eq!(codex.daily_30d.last().unwrap().date, "2026-12-05");
+        assert_eq!(codex.daily_30d.last().unwrap().tokens, 1200);
+
+        let all = dashboard_stats_with_tz(&store, None, today, &tz)?;
+        assert_eq!(all.tokens_1d, Some(2000));
+        assert_eq!(all.tokens_30d, Some(5400));
+        assert_eq!(all.tokens_total, Some(10400));
         Ok(())
     }
 }

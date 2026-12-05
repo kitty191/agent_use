@@ -10,13 +10,18 @@
     "frontendDist": "../dist"
   },
   "app": {
+    "macOSPrivateApi": true,
     "windows": [
       {
         "title": "Agent Use",
-        "width": 1020,
-        "height": 720,
-        "minWidth": 620,
-        "minHeight": 520
+        "width": 660,
+        "height": 776,
+        "minWidth": 540,
+        "minHeight": 640,
+        "decorations": false,
+        "transparent": true,
+        "shadow": false,
+        "resizable": true
       }
     ],
     "security": {
