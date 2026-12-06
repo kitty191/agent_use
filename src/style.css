@@ -376,11 +376,28 @@ p {
   border-color: var(--pill-active-border);
 }
 
+.pill-nav-btn.topbar-action-btn {
+  gap: 6px;
+  padding: 6px 12px;
+  height: 32px;
+  color: var(--text-secondary);
+}
+
+.pill-nav-btn.topbar-action-btn:hover:not(:disabled) {
+  color: var(--text-primary);
+}
+
 .topbar-title {
   font-size: 13.5px;
   font-weight: 500;
   color: var(--text-secondary);
   letter-spacing: 0.01em;
+}
+
+.topbar-title-home {
+  font-weight: 600;
+  color: var(--text-primary);
+  user-select: none;
 }
 
 .topbar-right {

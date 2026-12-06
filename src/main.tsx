@@ -120,6 +120,10 @@ type StatsEntry = {
 
 type ThemeMode = "dark" | "light" | "system";
 type PageView = "dashboard" | "history" | "settings";
+type HistoryOrigin =
+  | { view: "dashboard"; tab: string }
+  | { view: "settings" };
+type SettingsOrigin = { tab: string };
 type ActivityMode = "daily" | "weekly" | "cumulative";
 type UsageReadState = "loading" | "active" | "partial" | "waiting" | "error";
 type PendingAction = "idle" | "initial" | "rescan" | "save";
@@ -572,6 +576,25 @@ function OverviewBarsIcon() {
       <line x1="4" y1="7" x2="15" y2="7" />
       <line x1="4" y1="12" x2="20" y2="12" />
       <line x1="4" y1="17" x2="11" y2="17" />
+    </svg>
+  );
+}
+
+function HistoryIcon() {
+  return (
+    <svg
+      className="icon-sm"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.9"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+      <path d="M3 3v5h5" />
+      <path d="M12 7v5l3 2" />
     </svg>
   );
 }
@@ -1154,7 +1177,13 @@ function App() {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [pageView, setPageView] = useState<PageView>("dashboard");
   const [activeTab, setActiveTab] = useState<string>("overview");
-  const [hasInitializedTab, setHasInitializedTab] = useState(false);
+  const [historyOrigin, setHistoryOrigin] = useState<HistoryOrigin>({
+    view: "dashboard",
+    tab: "overview",
+  });
+  const [settingsOrigin, setSettingsOrigin] = useState<SettingsOrigin>({
+    tab: "overview",
+  });
   const [activityMode, setActivityMode] = useState<ActivityMode>("daily");
   const [selectedWindowKeyByProvider, setSelectedWindowKeyByProvider] =
     useState<Record<string, string>>({});
@@ -1388,18 +1417,8 @@ function App() {
     });
   }, [chosen]);
 
-  // Default to the first enabled platform on launch (or overview if none enabled).
-  useEffect(() => {
-    if (!settings?.confirmed || hasInitializedTab) return;
-    if (orderedTabs.length > 0) {
-      setActiveTab(orderedTabs[0].id);
-    } else {
-      setActiveTab("overview");
-    }
-    setHasInitializedTab(true);
-  }, [settings, orderedTabs, hasInitializedTab]);
-
   // Keep activeTab valid whenever enabled tabs change (save, rescan, or restart).
+  // Confirmed users always land on "overview" by default on launch.
   useEffect(() => {
     if (!settings?.confirmed) return;
     if (
@@ -1409,6 +1428,20 @@ function App() {
       setActiveTab("overview");
     }
   }, [settings, activeTab, orderedTabs]);
+
+  const resolveDashboardTab = useCallback(
+    (tab: string) => {
+      if (
+        tab !== "overview" &&
+        enabledSet.has(tab) &&
+        orderedTabs.some((a) => a.id === tab)
+      ) {
+        return tab;
+      }
+      return "overview";
+    },
+    [enabledSet, orderedTabs],
+  );
 
   const enabledKey = (settings?.enabled ?? []).join(",");
   const confirmed = settings?.confirmed ?? false;
@@ -1842,6 +1875,7 @@ function App() {
       setActiveTab((prev) =>
         prev === "overview" || next.enabled.includes(prev) ? prev : "overview",
       );
+      setSettingsOrigin({ tab: "overview" });
       setPageView("dashboard");
       setNewIds([]);
     } catch (e) {
@@ -2139,6 +2173,64 @@ function App() {
       ? `额度查询冷却至 ${formatClockHMS(Math.ceil(activeQuotaState.retryAt / 1000))}，点击仅刷新本地用量`
       : "刷新额度与本地用量";
 
+  const historyReturnTarget =
+    historyOrigin.view === "settings"
+      ? ({ view: "settings" } as const)
+      : ({
+          view: "dashboard",
+          tab: resolveDashboardTab(historyOrigin.tab),
+        } as const);
+
+  const historyBackLabel =
+    historyReturnTarget.view === "settings"
+      ? "返回设置"
+      : historyReturnTarget.tab === "overview"
+        ? "返回总览"
+        : `返回 ${shortName(
+            orderedTabs.find((a) => a.id === historyReturnTarget.tab) ?? {
+              id: historyReturnTarget.tab,
+              name: historyReturnTarget.tab,
+              status: "installed",
+              binary: null,
+            },
+          )}`;
+
+  const settingsReturnTab = resolveDashboardTab(settingsOrigin.tab);
+  const settingsBackLabel =
+    settingsReturnTab === "overview"
+      ? "返回总览"
+      : `返回 ${shortName(
+          orderedTabs.find((a) => a.id === settingsReturnTab) ?? {
+            id: settingsReturnTab,
+            name: settingsReturnTab,
+            status: "installed",
+            binary: null,
+          },
+        )}`;
+
+  const handleBackNavigation = () => {
+    setError("");
+    if (pageView === "history") {
+      if (historyReturnTarget.view === "settings") {
+        setPageView("settings");
+      } else {
+        setActiveTab(historyReturnTarget.tab);
+        setPageView("dashboard");
+      }
+      return;
+    }
+    if (pageView === "settings") {
+      if (settings?.confirmed) {
+        setActiveTab(settingsReturnTab);
+        setPageView("dashboard");
+      }
+      return;
+    }
+    if (activeTab !== "overview") {
+      setActiveTab("overview");
+    }
+  };
+
   return (
     <div className="viewport-stage">
       <div className="obsidian-card" data-view={pageView}>
@@ -2146,11 +2238,69 @@ function App() {
         <header className="card-topbar" onMouseDown={handleDragMouseDown}>
           <div className="topbar-left">
             {pageView === "dashboard" ? (
+              activeTab === "overview" ? (
+                <span className="topbar-title topbar-title-home">用量统计</span>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    className="pill-nav-btn"
+                    disabled={busy}
+                    onClick={handleBackNavigation}
+                  >
+                    <BackChevronIcon />
+                    <span>返回总览</span>
+                  </button>
+                  <span className="topbar-title">用量统计</span>
+                </>
+              )
+            ) : pageView === "history" ? (
+              <>
+                <button
+                  type="button"
+                  className="pill-nav-btn"
+                  disabled={busy}
+                  onClick={handleBackNavigation}
+                >
+                  <BackChevronIcon />
+                  <span>{historyBackLabel}</span>
+                </button>
+                <span className="topbar-title">历史用量</span>
+              </>
+            ) : (
+              <>
+                {settings?.confirmed && (
+                  <button
+                    type="button"
+                    className="pill-nav-btn"
+                    disabled={busy}
+                    onClick={handleBackNavigation}
+                  >
+                    <BackChevronIcon />
+                    <span>{settingsBackLabel}</span>
+                  </button>
+                )}
+                <span
+                  className={
+                    settings?.confirmed
+                      ? "topbar-title"
+                      : "topbar-title topbar-title-home"
+                  }
+                >
+                  平台与设置
+                </span>
+              </>
+            )}
+          </div>
+
+          <div className="topbar-right">
+            {pageView === "dashboard" && settings?.confirmed && (
               <button
                 type="button"
-                className="pill-nav-btn"
+                className="pill-nav-btn topbar-action-btn"
                 disabled={!settings || busy}
                 onClick={() => {
+                  setHistoryOrigin({ view: "dashboard", tab: activeTab });
                   setHistoryProvider(
                     activeTab === "overview" ? null : activeTab,
                   );
@@ -2158,33 +2308,10 @@ function App() {
                   setError("");
                 }}
               >
-                <BackChevronIcon />
+                <HistoryIcon />
                 <span>历史明细</span>
               </button>
-            ) : (
-              <button
-                type="button"
-                className="pill-nav-btn"
-                disabled={!settings?.confirmed || busy}
-                onClick={() => {
-                  setPageView("dashboard");
-                  setError("");
-                }}
-              >
-                <BackChevronIcon />
-                <span>返回统计</span>
-              </button>
             )}
-            <span className="topbar-title">
-              {pageView === "history"
-                ? "历史用量"
-                : pageView === "settings"
-                  ? "平台与设置"
-                  : "用量统计"}
-            </span>
-          </div>
-
-          <div className="topbar-right">
             <button
               type="button"
               className={pinned ? "circle-btn active" : "circle-btn"}
@@ -2337,8 +2464,10 @@ function App() {
                           className="mini-action-btn"
                           onClick={(e) => {
                             e.preventDefault();
+                            setHistoryOrigin({ view: "settings" });
                             setHistoryProvider(a.id);
                             setPageView("history");
+                            setError("");
                           }}
                         >
                           查看历史
@@ -2554,6 +2683,7 @@ function App() {
                                 type="button"
                                 className="primary-pill-btn btn-compact"
                                 onClick={() => {
+                                  setSettingsOrigin({ tab: "overview" });
                                   setDraft(settings.enabled);
                                   setPageView("settings");
                                   setError("");
@@ -2998,7 +3128,14 @@ function App() {
                                   <button
                                     type="button"
                                     className="mini-action-btn"
-                                    onClick={() => setPageView("settings")}
+                                    onClick={() => {
+                                      setSettingsOrigin({
+                                        tab: activeAgent.id,
+                                      });
+                                      setDraft(settings?.enabled ?? []);
+                                      setPageView("settings");
+                                      setError("");
+                                    }}
                                   >
                                     配置 CLI 桥接
                                   </button>
@@ -3256,9 +3393,21 @@ function App() {
               disabled={!settings || busy}
               onClick={() => {
                 if (pageView === "settings") {
-                  if (settings?.confirmed) setPageView("dashboard");
+                  if (settings?.confirmed) {
+                    setActiveTab(settingsReturnTab);
+                    setPageView("dashboard");
+                  }
                 } else {
-                  setDraft(settings?.enabled ?? []);
+                  if (pageView === "dashboard") {
+                    setSettingsOrigin({ tab: activeTab });
+                    setDraft(settings?.enabled ?? []);
+                  } else if (
+                    pageView === "history" &&
+                    historyOrigin.view !== "settings"
+                  ) {
+                    setSettingsOrigin({ tab: historyOrigin.tab });
+                    setDraft(settings?.enabled ?? []);
+                  }
                   setPageView("settings");
                 }
                 setError("");
