@@ -82,6 +82,7 @@ const PROVIDER_COLORS: Record<string, string> = {
   codex: "var(--chart-codex)",
   antigravity: "var(--chart-antigravity)",
   claude: "var(--chart-claude)",
+  deepseek: "var(--chart-deepseek)",
 };
 
 function providerColor(id: string) {
@@ -435,6 +436,10 @@ function TrendChart({
         <span>
           <i className="legend-swatch" style={{ background: "var(--chart-claude)" }} />
           Claude Code
+        </span>
+        <span>
+          <i className="legend-swatch" style={{ background: "var(--chart-deepseek)" }} />
+          DeepSeek
         </span>
         <span>
           <i className="legend-swatch swatch-zero" />

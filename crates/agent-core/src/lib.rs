@@ -1,3 +1,4 @@
+pub mod deepseek;
 pub mod discovery;
 pub mod history;
 pub mod quota;

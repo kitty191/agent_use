@@ -53,6 +53,40 @@ type CreditBalance = {
   amount: number;
   unit?: string | null;
 };
+type BalanceInfo = {
+  currency: string;
+  total_balance: string;
+  granted_balance: string;
+  topped_up_balance: string;
+};
+type DeepSeekSourceSummary = {
+  source: string;
+  label: string;
+  records: number;
+  tokens: number;
+};
+type DeepSeekStatus = {
+  configured: boolean;
+  source: string;
+  desktop_installed: boolean;
+  usage_sources: DeepSeekSourceSummary[];
+};
+type DeepSeekImportResult = {
+  imported: number;
+  duplicates: number;
+  cross_client_overlaps: number;
+  skipped_unverified: number;
+  total_tokens_imported: number;
+};
+type DeepSeekMutationResponse = {
+  status: DeepSeekStatus;
+  settings: Settings | null;
+};
+type DeepSeekImportResponse = {
+  result: DeepSeekImportResult;
+  status: DeepSeekStatus;
+  settings: Settings | null;
+};
 type Quota = {
   provider?: string;
   account_id?: string | null;
@@ -63,6 +97,8 @@ type Quota = {
   source?: string;
   source_kind?: string;
   ai_credits?: CreditBalance | null;
+  balance_available?: boolean | null;
+  balances?: BalanceInfo[];
 };
 type QuotaRefreshResult = {
   quota: Quota | null;
@@ -130,8 +166,8 @@ type PendingAction = "idle" | "initial" | "rescan" | "save";
 type ActivityKind = "verified" | "zero" | "incomplete" | "legacy" | "empty";
 type QuotaTone = "healthy" | "warn" | "danger" | "muted";
 
-const USAGE_PROVIDERS = new Set(["codex", "claude", "antigravity"]);
-const QUOTA_PROVIDERS = new Set(["codex", "antigravity"]);
+const USAGE_PROVIDERS = new Set(["codex", "claude", "antigravity", "deepseek"]);
+const QUOTA_PROVIDERS = new Set(["codex", "antigravity", "deepseek"]);
 const supportsLocalUsage = (id: string) => USAGE_PROVIDERS.has(id);
 const supportsQuota = (id: string) => QUOTA_PROVIDERS.has(id);
 const hasTauriRuntime = () =>
@@ -151,22 +187,104 @@ const SHORT_NAME: Record<string, string> = {
 
 const shortName = (agent: Agent) => SHORT_NAME[agent.id] ?? agent.name;
 
-const statusText = (a: Agent) =>
-  ({
-    installed: "已检测到",
-    data: "仅发现历史记录",
-    history: "仅有本地历史",
-    missing: "未检测到",
-  })[a.status] ?? a.status;
+const statusText = (a: Agent, dsStatus?: DeepSeekStatus | null) => {
+  if (a.id === "deepseek") {
+    if (dsStatus?.configured) return "已配置";
+    if (dsStatus?.desktop_installed) return "仅桌面端";
+    if (a.status === "data") return "已导入记录";
+    if (a.status === "installed") return "已检测到";
+    return "未连接 API";
+  }
+  return (
+    ({
+      installed: "已检测到",
+      data: "仅发现历史记录",
+      history: "仅有本地历史",
+      missing: "未检测到",
+    })[a.status] ?? a.status
+  );
+};
 
-const capability = (id: string) =>
-  id === "codex"
-    ? "本机 Token · 在线账号与模型限额"
-    : id === "claude"
-      ? "本机对话日志 Token · 离线统计"
-      : id === "antigravity"
-        ? "本机对话日志 Token · 官方 CLI 实时额度 / statusLine 快照"
-        : "已发现平台 · 用量与限额来源待验证";
+const capability = (id: string, dsStatus?: DeepSeekStatus | null) => {
+  if (id === "codex") return "本机 Token · 在线账号与模型限额";
+  if (id === "claude") return "本机对话日志 Token · 离线统计";
+  if (id === "antigravity")
+    return "本机对话日志 Token · 官方 CLI 实时额度 / statusLine 快照";
+  if (id === "deepseek") {
+    if (dsStatus?.configured && dsStatus?.desktop_installed) {
+      return "官方 API 余额 · 已检测到桌面端 · 支持导入可核验用量";
+    }
+    if (dsStatus?.configured) {
+      return "官方 API 余额 · 支持导入可核验用量";
+    }
+    if (dsStatus?.desktop_installed) {
+      return "已检测到 DeepSeek 桌面端（仅桌面端无余额接口，连接 API 后可查余额）";
+    }
+    if ((dsStatus?.usage_sources.length ?? 0) > 0) {
+      return "已导入可核验用量记录 · 连接 DeepSeek API 后可查余额";
+    }
+    return "连接 DeepSeek API 查看实时余额 · 支持导入可核验用量记录";
+  }
+  return "已发现平台 · 用量与限额来源待验证";
+};
+
+function formatCurrencyAmount(currency: string, rawAmount: string): string {
+  const trimmed = (rawAmount ?? "").trim();
+  const num = Number(trimmed);
+  let formatted = trimmed || "0.00";
+  if (Number.isFinite(num)) {
+    const dotIdx = trimmed.indexOf(".");
+    const rawFracLen = dotIdx >= 0 ? trimmed.length - dotIdx - 1 : 0;
+    const minDigits = 2;
+    const maxDigits = Math.max(2, Math.min(rawFracLen, 6));
+    formatted = num.toLocaleString("en-US", {
+      minimumFractionDigits: minDigits,
+      maximumFractionDigits: maxDigits,
+    });
+  }
+  const code = currency.trim().toUpperCase();
+  const symbols: Record<string, string> = {
+    CNY: "¥",
+    RMB: "¥",
+    USD: "$",
+    EUR: "€",
+    GBP: "£",
+    HKD: "HK$",
+    JPY: "¥",
+  };
+  const sym = symbols[code];
+  return sym ? `${sym}${formatted}` : `${code} ${formatted}`;
+}
+
+function describeDeepSeekBalance(q: Quota | null) {
+  const balances = q?.balances ?? [];
+  if (balances.length > 0) {
+    const formattedTotals = balances.map((b) =>
+      formatCurrencyAmount(b.currency, b.total_balance),
+    );
+    const allZero = balances.every((b) => {
+      const n = Number(b.total_balance);
+      return Number.isFinite(n) && n === 0;
+    });
+    const unavailable = q?.balance_available === false || allZero;
+    return {
+      hasBalance: true,
+      allZero: unavailable,
+      balances,
+      formattedTotals,
+      compactJoined: formattedTotals.join(" / "),
+      tone: (unavailable ? "warn" : "healthy") as QuotaTone,
+    };
+  }
+  return {
+    hasBalance: false,
+    allZero: false,
+    balances: [] as BalanceInfo[],
+    formattedTotals: [] as string[],
+    compactJoined: "余额待读取",
+    tone: "muted" as QuotaTone,
+  };
+}
 
 function formatCompactTokens(n: number | null | undefined): string {
   if (n == null || !Number.isFinite(n)) return "—";
@@ -803,7 +921,7 @@ function TrendBand({
       </div>
 
       <div className="trend-stat-right">
-        <span className="section-label">近 1 天</span>
+        <span className="section-label">今日 Token</span>
         <strong
           className={rightWarn ? "trend-big-val val-warn" : "trend-big-val"}
           title={todaySummary.detail}
@@ -1210,8 +1328,23 @@ function App() {
   const [quotaMap, setQuotaMap] = useState<Record<string, QuotaState>>({});
   const [statsByKey, setStatsByKey] = useState<Record<string, StatsEntry>>({});
   const [bridgeInfo, setBridgeInfo] = useState<BridgeInfo | null>(null);
+  const [deepseekStatus, setDeepseekStatus] = useState<DeepSeekStatus | null>(
+    null,
+  );
+  const [dsKeyInput, setDsKeyInput] = useState("");
+  const [dsBusy, setDsBusy] = useState(false);
+  const [dsFeedback, setDsFeedback] = useState<{
+    text: string;
+    isError: boolean;
+  } | null>(null);
+  const [dsImportSource, setDsImportSource] = useState<
+    "open_platform_api" | "third_party_client" | "web_or_desktop"
+  >("open_platform_api");
   const [copiedKey, setCopiedKey] = useState("");
   const [now, setNow] = useState(() => Math.floor(Date.now() / 1000));
+
+  const dsKeyInputRef = useRef<HTMLInputElement | null>(null);
+  const dsFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const quotaInFlightRef = useRef<Record<string, boolean>>({});
   const quotaRetryAtRef = useRef<Record<string, number>>({});
@@ -1358,12 +1491,25 @@ function App() {
     setSettings(next);
   }, []);
 
+  const loadDeepSeekStatus = useCallback(async () => {
+    try {
+      const st = await invoke<DeepSeekStatus>("deepseek_status");
+      setDeepseekStatus(st);
+      return st;
+    } catch {
+      return null;
+    }
+  }, []);
+
   const loadSettings = useCallback(
     async (rescan: boolean) => {
       setPending(rescan ? "rescan" : "initial");
       setError("");
       try {
-        const next = await invoke<Settings>("load_settings", { rescan });
+        const [next] = await Promise.all([
+          invoke<Settings>("load_settings", { rescan }),
+          loadDeepSeekStatus(),
+        ]);
         if (rescan && settings) {
           setNewIds(
             next.agents
@@ -1386,7 +1532,7 @@ function App() {
         setPending("idle");
       }
     },
-    [applySettingsState, pageView, settings],
+    [applySettingsState, loadDeepSeekStatus, pageView, settings],
   );
 
   useEffect(() => {
@@ -1413,7 +1559,10 @@ function App() {
   );
 
   const missing = useMemo(
-    () => settings?.agents.filter((a) => !found.includes(a)) ?? [],
+    () =>
+      settings?.agents.filter(
+        (a) => a.id !== "deepseek" && !found.includes(a),
+      ) ?? [],
     [settings, found],
   );
 
@@ -1688,15 +1837,17 @@ function App() {
   );
 
   // Load cached quotas and poll enabled quota providers:
-  // - Live CLI providers (Codex, Antigravity with `agy`): 5 min interval + exponential failure backoff
+  // - Live CLI/API providers (Codex, Antigravity with `agy`, DeepSeek API): 5 min interval + exponential failure backoff
   // - Desktop-only Antigravity (local statusLine file): 30 sec check
+  const deepseekConfigured = deepseekStatus?.configured ?? false;
   useEffect(() => {
     if (!confirmed || !settings) return;
     const enabledQuotaAgents = found.filter(
       (a) =>
         settings.enabled.includes(a.id) &&
         a.status !== "history" &&
-        supportsQuota(a.id),
+        supportsQuota(a.id) &&
+        (a.id !== "deepseek" || deepseekConfigured),
     );
     const timers: number[] = [];
     for (const agent of enabledQuotaAgents) {
@@ -1733,9 +1884,11 @@ function App() {
             void refreshProviderQuota(agent.id, "auto");
           }
         });
-      const usesLiveCli =
-        agent.id === "codex" || (agent.id === "antigravity" && Boolean(agent.binary));
-      const interval = usesLiveCli ? 300_000 : 30_000;
+      const usesLiveApi =
+        agent.id === "codex" ||
+        agent.id === "deepseek" ||
+        (agent.id === "antigravity" && Boolean(agent.binary));
+      const interval = usesLiveApi ? 300_000 : 30_000;
       timers.push(
         window.setInterval(() => {
           void refreshProviderQuota(agent.id, "auto");
@@ -1745,7 +1898,14 @@ function App() {
     return () => {
       timers.forEach((t) => window.clearInterval(t));
     };
-  }, [confirmed, enabledKey, found, settings, refreshProviderQuota]);
+  }, [
+    confirmed,
+    enabledKey,
+    found,
+    settings,
+    deepseekConfigured,
+    refreshProviderQuota,
+  ]);
 
   // Antigravity bridge info
   useEffect(() => {
@@ -1898,6 +2058,146 @@ function App() {
     }
   }
 
+  const clearDeepSeekQuotaClientState = useCallback(() => {
+    providerEpochRef.current.deepseek =
+      (providerEpochRef.current.deepseek ?? 0) + 1;
+    quotaInFlightRef.current.deepseek = false;
+    quotaRetryAtRef.current.deepseek = 0;
+    autoBackoffUntilRef.current.deepseek = 0;
+    autoFailCountRef.current.deepseek = 0;
+    setQuotaMap((prev) => {
+      if (!("deepseek" in prev)) return prev;
+      const copy = { ...prev };
+      delete copy.deepseek;
+      return copy;
+    });
+  }, []);
+
+  const handleSaveDeepSeekKey = useCallback(async () => {
+    const trimmed = dsKeyInput.trim();
+    if (!trimmed) {
+      setDsFeedback({ text: "请输入有效的 DeepSeek API Key。", isError: true });
+      return;
+    }
+    setDsBusy(true);
+    setDsFeedback(null);
+    try {
+      const res = await invoke<DeepSeekMutationResponse>(
+        "set_deepseek_api_key",
+        { apiKey: trimmed },
+      );
+      setDsKeyInput("");
+      clearDeepSeekQuotaClientState();
+      setDeepseekStatus(res.status);
+      if (res.settings) {
+        applySettingsState(res.settings);
+      }
+      setDraft((prev) =>
+        prev.includes("deepseek") ? prev : [...prev, "deepseek"],
+      );
+      const alreadyEnabled = Boolean(
+        res.settings?.enabled.includes("deepseek"),
+      );
+      if (alreadyEnabled) {
+        void refreshProviderQuota("deepseek", "manual");
+      }
+      setDsFeedback({
+        text: alreadyEnabled
+          ? "已保存至 macOS 系统钥匙串，已清除旧余额缓存并重新查询。"
+          : "已保存至 macOS 系统钥匙串（状态：已配置）。请点击下方「保存选择」以在主页启用 DeepSeek。",
+        isError: false,
+      });
+    } catch (e) {
+      setDsKeyInput("");
+      setDsFeedback({ text: String(e), isError: true });
+    } finally {
+      setDsBusy(false);
+    }
+  }, [
+    applySettingsState,
+    clearDeepSeekQuotaClientState,
+    dsKeyInput,
+    refreshProviderQuota,
+  ]);
+
+  const handleRemoveDeepSeekKey = useCallback(async () => {
+    setDsBusy(true);
+    setDsFeedback(null);
+    try {
+      const res = await invoke<DeepSeekMutationResponse>(
+        "remove_deepseek_api_key",
+      );
+      setDsKeyInput("");
+      clearDeepSeekQuotaClientState();
+      setDeepseekStatus(res.status);
+      if (res.settings) {
+        applySettingsState(res.settings);
+      }
+      if (
+        !res.status.configured &&
+        !res.status.desktop_installed &&
+        res.status.usage_sources.length === 0 &&
+        !res.settings?.enabled.includes("deepseek")
+      ) {
+        setDraft((prev) => prev.filter((id) => id !== "deepseek"));
+      }
+      setDsFeedback({
+        text: res.status.configured
+          ? "已移除系统钥匙串中的密钥（当前仍检测到环境变量 DEEPSEEK_API_KEY），旧余额缓存已清除。"
+          : "已从 macOS 系统钥匙串移除 API Key，并清除旧账号余额缓存。",
+        isError: false,
+      });
+    } catch (e) {
+      setDsFeedback({ text: String(e), isError: true });
+    } finally {
+      setDsBusy(false);
+    }
+  }, [applySettingsState, clearDeepSeekQuotaClientState]);
+
+  const handleImportDeepSeekFile = useCallback(
+    async (file: File) => {
+      setDsBusy(true);
+      setDsFeedback(null);
+      try {
+        const content = await file.text();
+        const res = await invoke<DeepSeekImportResponse>(
+          "import_deepseek_usage",
+          {
+            content,
+            defaultSource: dsImportSource,
+          },
+        );
+        setDeepseekStatus(res.status);
+        if (res.settings) {
+          applySettingsState(res.settings);
+        }
+        const r = res.result;
+        const parts = [
+          `新导入 ${r.imported} 条（+${r.total_tokens_imported.toLocaleString()} Tokens）`,
+        ];
+        if (r.duplicates > 0) parts.push(`跳过重复 ${r.duplicates} 条`);
+        if (r.cross_client_overlaps > 0)
+          parts.push(`跨客户端重叠 ${r.cross_client_overlaps} 条（总览自动去重）`);
+        if (r.skipped_unverified > 0)
+          parts.push(`忽略缺少核验字段 ${r.skipped_unverified} 条`);
+        setDsFeedback({
+          text: `导入完成：${parts.join("，")}。`,
+          isError: r.imported === 0 && r.duplicates === 0,
+        });
+        await pollUsageAll();
+        void fetchDashboardStats("overview");
+        if (enabledSetRef.current.has("deepseek")) {
+          void fetchDashboardStats("deepseek");
+        }
+      } catch (e) {
+        setDsFeedback({ text: `导入失败：${String(e)}`, isError: true });
+      } finally {
+        setDsBusy(false);
+      }
+    },
+    [applySettingsState, dsImportSource, fetchDashboardStats, pollUsageAll],
+  );
+
   const togglePin = useCallback(async () => {
     if (pinBusyRef.current) return;
     pinBusyRef.current = true;
@@ -2012,7 +2312,9 @@ function App() {
       orderedTabs.find(
         (a) =>
           a.status !== "history" &&
-          (quotaMap[a.id]?.quota?.windows?.length ?? 0) > 0,
+          ((quotaMap[a.id]?.quota?.windows?.length ?? 0) > 0 ||
+            (a.id === "deepseek" &&
+              (quotaMap[a.id]?.quota?.balances?.length ?? 0) > 0)),
       ) ??
       orderedTabs[0] ??
       null
@@ -2033,6 +2335,17 @@ function App() {
       pillTargetAgent.status !== "history"
         ? quotaMap[pillTargetAgent.id]?.quota
         : null;
+    if (pillTargetAgent.id === "deepseek") {
+      const dsBal = describeDeepSeekBalance(q ?? null);
+      return {
+        tone: dsBal.tone,
+        label: "DeepSeek",
+        value: dsBal.hasBalance
+          ? `剩余金额 ${dsBal.compactJoined}`
+          : "余额待读取",
+        sub: "",
+      };
+    }
     if (q && q.windows.length > 0) {
       const win = resolveSelectedWindow(
         q.windows,
@@ -2167,6 +2480,9 @@ function App() {
     (a) => usageStates[a.id] === "active",
   );
 
+  const onlyDeepSeekEnabled =
+    chosen.length > 0 && chosen.every((a) => a.id === "deepseek");
+
   const footerLocalText = hasErrorState
     ? "本地采集读取失败"
     : hasPartialState
@@ -2177,9 +2493,11 @@ function App() {
         ? `本地日志最近记录 ${formatDateTime(localFooterLatestSec)}`
         : hasActiveState
           ? "本地增量监听中"
-          : usageChosen.length > 0
-            ? "等待首次对话记录"
-            : "尚未启用监控平台";
+          : onlyDeepSeekEnabled
+            ? "尚无可核验的用量记录"
+            : usageChosen.length > 0
+              ? "等待首次对话记录"
+              : "尚未启用监控平台";
 
   const refreshBtnTitle =
     activeTab !== "overview" && activeCooldownActive && activeQuotaState
@@ -2467,9 +2785,17 @@ function App() {
                           {newIds.includes(a.id) && (
                             <span className="tag-pill tag-accent">新发现</span>
                           )}
-                          <span className="tag-pill">{statusText(a)}</span>
+                          <span
+                            className={
+                              a.id === "deepseek" && deepseekStatus?.configured
+                                ? "tag-pill tag-ok"
+                                : "tag-pill"
+                            }
+                          >
+                            {statusText(a, deepseekStatus)}
+                          </span>
                         </div>
-                        <small>{capability(a.id)}</small>
+                        <small>{capability(a.id, deepseekStatus)}</small>
                       </div>
                       {dbHistoryOnly ? (
                         <button
@@ -2507,6 +2833,197 @@ function App() {
                     </label>
                   );
                 })}
+                {!found.some((a) => a.id === "deepseek") && (
+                  <div className="settings-row" data-deepseek-connect-row="true">
+                    <ProviderBadge id="deepseek" size="md" />
+                    <div className="settings-row-info">
+                      <div className="settings-row-title">
+                        <strong>DeepSeek</strong>
+                        <span className="tag-pill">未连接 API</span>
+                      </div>
+                      <small>{capability("deepseek", deepseekStatus)}</small>
+                    </div>
+                    <button
+                      type="button"
+                      className="mini-action-btn"
+                      disabled={busy || dsBusy}
+                      onClick={() => {
+                        dsKeyInputRef.current?.focus();
+                        dsKeyInputRef.current?.scrollIntoView({
+                          behavior: "smooth",
+                          block: "center",
+                        });
+                      }}
+                    >
+                      连接 DeepSeek API
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {/* DeepSeek API Credential & Verified Usage Import Panel */}
+              <div className="ds-settings-card" data-deepseek-settings="true">
+                <div className="ds-settings-head">
+                  <div className="ds-settings-head-left">
+                    <ProviderBadge id="deepseek" size="xs" />
+                    <div>
+                      <div className="settings-row-title">
+                        <strong>连接 DeepSeek API</strong>
+                        <span
+                          className={
+                            deepseekStatus?.configured
+                              ? "tag-pill tag-ok"
+                              : "tag-pill"
+                          }
+                        >
+                          {deepseekStatus?.configured ? "已配置" : "未配置"}
+                        </span>
+                        {deepseekStatus?.configured && (
+                          <span className="tag-pill">
+                            {deepseekStatus.source === "keychain"
+                              ? "macOS 系统钥匙串"
+                              : "环境变量 DEEPSEEK_API_KEY"}
+                          </span>
+                        )}
+                      </div>
+                      <p className="sub-copy">
+                        API Key 保存在 macOS 系统钥匙串，不写入 SQLite 或日志；访达打开后可随时更换或移除。
+                      </p>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="ds-settings-block">
+                  <div className="ds-key-form">
+                    <input
+                      ref={dsKeyInputRef}
+                      type="password"
+                      className="ds-key-input"
+                      autoComplete="off"
+                      spellCheck={false}
+                      placeholder={
+                        deepseekStatus?.configured
+                          ? "输入新的 DeepSeek API Key 以更换"
+                          : "输入 DeepSeek API Key（仅保存在系统钥匙串）"
+                      }
+                      aria-label="DeepSeek API Key"
+                      value={dsKeyInput}
+                      disabled={dsBusy}
+                      onChange={(e) => setDsKeyInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          void handleSaveDeepSeekKey();
+                        }
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="mini-action-btn"
+                      disabled={dsBusy || !dsKeyInput.trim()}
+                      onClick={() => void handleSaveDeepSeekKey()}
+                    >
+                      {deepseekStatus?.configured ? "更换密钥" : "保存密钥"}
+                    </button>
+                    {deepseekStatus?.source === "keychain" && (
+                      <button
+                        type="button"
+                        className="mini-action-btn btn-danger"
+                        disabled={dsBusy}
+                        onClick={() => void handleRemoveDeepSeekKey()}
+                      >
+                        移除密钥
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="ds-settings-block">
+                  <div className="settings-row-title">
+                    <strong>导入 DeepSeek 用量记录</strong>
+                    <span className="tag-pill">JSON / JSONL / SSE</span>
+                  </div>
+                  <p className="sub-copy">
+                    仅导入包含响应 ID、时间戳与官方 <code>usage</code> 的可核验记录；重复导入或经 Codex/Claude 产生的相同响应会自动去重。
+                  </p>
+                  <div className="ds-import-controls">
+                    <select
+                      className="ds-select"
+                      aria-label="默认用量来源"
+                      value={dsImportSource}
+                      disabled={dsBusy}
+                      onChange={(e) =>
+                        setDsImportSource(
+                          e.target.value as
+                            | "open_platform_api"
+                            | "third_party_client"
+                            | "web_or_desktop",
+                        )
+                      }
+                    >
+                      <option value="open_platform_api">开放平台 API</option>
+                      <option value="third_party_client">第三方客户端</option>
+                      <option value="web_or_desktop">网页/桌面聊天</option>
+                    </select>
+                    <input
+                      ref={dsFileInputRef}
+                      type="file"
+                      accept=".json,.jsonl,.txt,.log,.sse"
+                      className="ds-file-input-hidden"
+                      aria-label="选择 DeepSeek 用量记录文件"
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        e.target.value = "";
+                        if (file) void handleImportDeepSeekFile(file);
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="mini-action-btn"
+                      disabled={dsBusy}
+                      onClick={() => dsFileInputRef.current?.click()}
+                    >
+                      {dsBusy ? "处理中…" : "选择记录文件导入"}
+                    </button>
+                  </div>
+
+                  {(deepseekStatus?.usage_sources.length ?? 0) > 0 && (
+                    <div className="ds-source-chips">
+                      <span className="section-sub">已入库来源：</span>
+                      {deepseekStatus?.usage_sources.map((s) => (
+                        <span className="tag-pill" key={s.source}>
+                          {s.label} · {s.records} 次 ·{" "}
+                          {s.tokens.toLocaleString()}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  {dsFeedback && (
+                    <div
+                      role="status"
+                      className={
+                        dsFeedback.isError
+                          ? "ds-feedback is-error"
+                          : "ds-feedback"
+                      }
+                    >
+                      {dsFeedback.text}
+                    </div>
+                  )}
+
+                  <details className="obs-details">
+                    <summary>如何获取可核验的 DeepSeek 用量文件？</summary>
+                    <div className="bridge-box">
+                      <p className="bridge-note">
+                        本机未检测到自动落盘官方 <code>usage</code> 的 DeepSeek 客户端日志。可将开放平台 API（Chat Completions / Responses / Anthropic 兼容接口）响应、代理抓包或第三方客户端导出的 JSON / JSONL / SSE 保存后在此导入。每条记录需包含 <code>id</code>（或 <code>response_id</code>）、<code>created</code>（或 RFC3339 <code>timestamp</code>）与官方 <code>usage</code> 字段；流式输出自动只记最终用量。
+                      </p>
+                      <pre className="bridge-pre">
+                        {`{"id":"chatcmpl-demo-1","created":1765000000,"source":"open_platform_api","usage":{"prompt_tokens":1000,"prompt_cache_hit_tokens":800,"prompt_cache_miss_tokens":200,"completion_tokens":200,"total_tokens":1200}}`}
+                      </pre>
+                    </div>
+                  </details>
+                </div>
               </div>
 
               {missing.length > 0 && (
@@ -2629,13 +3146,27 @@ function App() {
               {found.length === 0 ? (
                 <div className="obs-empty">
                   <p>尚未发现本机 AI Agent 平台</p>
-                  <button
-                    type="button"
-                    className="primary-pill-btn"
-                    onClick={() => void loadSettings(true)}
-                  >
-                    重新扫描
-                  </button>
+                  <div className="bridge-btn-row">
+                    <button
+                      type="button"
+                      className="primary-pill-btn"
+                      onClick={() => void loadSettings(true)}
+                    >
+                      重新扫描
+                    </button>
+                    <button
+                      type="button"
+                      className="mini-action-btn"
+                      onClick={() => {
+                        setSettingsOrigin({ tab: "overview" });
+                        setDraft(settings.enabled);
+                        setPageView("settings");
+                        setError("");
+                      }}
+                    >
+                      连接 DeepSeek API
+                    </button>
+                  </div>
                 </div>
               ) : activeTab === "overview" || !activeAgent ? (
                 /* OVERVIEW TAB */
@@ -2727,18 +3258,23 @@ function App() {
                                 const inCooldown = Boolean(
                                   qs && qs.retryAt > now * 1000,
                                 );
+                                const isDeepSeek = agent.id === "deepseek";
+                                const dsBal = isDeepSeek
+                                  ? describeDeepSeekBalance(q)
+                                  : null;
                                 return (
                                   <button
                                     type="button"
                                     key={agent.id}
                                     className="overview-prov-row"
+                                    data-overview-provider={agent.id}
                                     onClick={() => setActiveTab(agent.id)}
                                   >
                                     <div className="overview-prov-top">
                                       <span className="overview-prov-name">
                                         <ProviderBadge id={agent.id} size="xs" />
                                         <strong>{shortName(agent)}</strong>
-                                        {desc?.isDisabled && (
+                                        {!isDeepSeek && desc?.isDisabled && (
                                           <span className="tag-pill tag-disabled">
                                             已停用
                                           </span>
@@ -2753,7 +3289,22 @@ function App() {
                                         )}
                                       </span>
                                       <span className="overview-prov-right">
-                                        {win && desc ? (
+                                        {isDeepSeek && dsBal ? (
+                                          dsBal.hasBalance ? (
+                                            <>
+                                              <small>剩余金额</small>
+                                              <b
+                                                className={`tone-text-${dsBal.tone}`}
+                                              >
+                                                {dsBal.compactJoined}
+                                              </b>
+                                            </>
+                                          ) : (
+                                            <b className="tone-text-muted">
+                                              余额待读取
+                                            </b>
+                                          )
+                                        ) : win && desc ? (
                                           <>
                                             <b
                                               className={`tone-text-${desc.tone}`}
@@ -2783,7 +3334,7 @@ function App() {
                                         )}
                                       </span>
                                     </div>
-                                    {desc && desc.hasProgressBar && (
+                                    {!isDeepSeek && desc && desc.hasProgressBar && (
                                       <div className="mini-progress-track">
                                         <div
                                           className={`mini-progress-fill tone-${desc.tone}`}
@@ -2799,9 +3350,7 @@ function App() {
 
                           <div className="token-kpi-row">
                             <div className="token-kpi">
-                              <span className="section-label">
-                                近 1 天 Tokens
-                              </span>
+                              <span className="section-label">今日 Token</span>
                               <strong title={overviewTodaySummary.detail}>
                                 {overviewTodaySummary.compact}
                               </strong>
@@ -2878,15 +3427,20 @@ function App() {
               ) : (
                 /* SINGLE ENABLED PROVIDER TAB */
                 (() => {
-                  const isHistoryOnly =
-                    activeAgent.status === "data" ||
-                    activeAgent.status === "history";
+                  const isDeepSeek = activeAgent.id === "deepseek";
                   const q = activeQuotaState?.quota ?? null;
-                  const windows = q?.windows ?? [];
-                  const activeWin = resolveSelectedWindow(
-                    windows,
-                    selectedWindowKeyByProvider[activeAgent.id],
-                  );
+                  const dsBal = isDeepSeek ? describeDeepSeekBalance(q) : null;
+                  const isHistoryOnly =
+                    !isDeepSeek &&
+                    (activeAgent.status === "data" ||
+                      activeAgent.status === "history");
+                  const windows = isDeepSeek ? [] : q?.windows ?? [];
+                  const activeWin = isDeepSeek
+                    ? null
+                    : resolveSelectedWindow(
+                        windows,
+                        selectedWindowKeyByProvider[activeAgent.id],
+                      );
                   const activeWinKey = activeWin
                     ? windowStableKey(activeWin)
                     : "";
@@ -2896,9 +3450,16 @@ function App() {
 
                   const isLocalSnapshot =
                     q != null &&
+                    !isDeepSeek &&
                     (q.source_kind === "local_snapshot" ||
                       (activeAgent.id === "antigravity" &&
                         q.source_kind !== "live_query"));
+
+                  const dsHasVerifiedUsage =
+                    (activeStats?.steps_total ?? 0) > 0 ||
+                    (activeUsage?.today_complete_steps ?? 0) > 0 ||
+                    activeUsage?.latest != null ||
+                    (deepseekStatus?.usage_sources.length ?? 0) > 0;
 
                   const todaySummary = activeUsage
                     ? describeActivity(
@@ -2954,26 +3515,39 @@ function App() {
                         <div className="provider-heading-right">
                           {isHistoryOnly && (
                             <span className="tag-pill">
-                              {statusText(activeAgent)}
+                              {statusText(activeAgent, deepseekStatus)}
+                            </span>
+                          )}
+                          {isDeepSeek && (
+                            <span
+                              className={
+                                deepseekStatus?.configured
+                                  ? "tag-pill tag-ok"
+                                  : "tag-pill"
+                              }
+                            >
+                              {statusText(activeAgent, deepseekStatus)}
                             </span>
                           )}
                         </div>
                       </div>
 
-                      {/* Hero Grid: Left Quota + 3 Token KPIs, Right Account Card */}
+                      {/* Hero Grid: Left Quota/Balance + 3 Token KPIs, Right Account Card */}
                       <div className="hero-grid">
                         <div className="hero-left">
-                          {/* Quota Window Header */}
+                          {/* Quota / DeepSeek API Balance Header */}
                           <div className="quota-head-row">
                             <div className="quota-title-inline">
                               <span className="quota-win-title">
-                                {activeWin
-                                  ? windowTitle(activeWin)
-                                  : supportsQuota(activeAgent.id)
-                                    ? "账号额度"
-                                    : "本地 Token 用量"}
+                                {isDeepSeek
+                                  ? "API 余额"
+                                  : activeWin
+                                    ? windowTitle(activeWin)
+                                    : supportsQuota(activeAgent.id)
+                                      ? "账号额度"
+                                      : "本地 Token 用量"}
                               </span>
-                              {winDesc?.isDisabled && (
+                              {!isDeepSeek && winDesc?.isDisabled && (
                                 <span className="tag-pill tag-disabled">
                                   已停用
                                 </span>
@@ -2982,27 +3556,141 @@ function App() {
                             <span
                               className="quota-reset-text"
                               title={
-                                activeWin?.reset != null
+                                !isDeepSeek && activeWin?.reset != null
                                   ? `预计重置：${formatDateTime(activeWin.reset)}`
                                   : undefined
                               }
                             >
-                              {activeWin?.reset != null
-                                ? formatResetShort(activeWin.reset - now)
-                                : activeQuotaState?.busy
+                              {isDeepSeek
+                                ? activeQuotaState?.busy
                                   ? "查询中…"
-                                  : activeWin
-                                    ? winDesc?.isDisabled
-                                      ? "额度池已停用"
-                                      : winDesc?.remPct === 100
-                                        ? "满额 · 未开始计时"
-                                        : "重置时间未知"
-                                    : ""}
+                                  : dsBal?.hasBalance
+                                    ? dsBal.allZero
+                                      ? "余额为零"
+                                      : "余额可用"
+                                    : deepseekStatus && !deepseekStatus.configured
+                                      ? "未配置 API Key"
+                                      : "余额待读取"
+                                : activeWin?.reset != null
+                                  ? formatResetShort(activeWin.reset - now)
+                                  : activeQuotaState?.busy
+                                    ? "查询中…"
+                                    : activeWin
+                                      ? winDesc?.isDisabled
+                                        ? "额度池已停用"
+                                        : winDesc?.remPct === 100
+                                          ? "满额 · 未开始计时"
+                                          : "重置时间未知"
+                                      : ""}
                             </span>
                           </div>
 
-                          {/* Huge Value Row + Conditional Progress Bar */}
-                          {activeWin && winDesc ? (
+                          {/* DeepSeek Balance Display OR Standard Quota Progress Bar */}
+                          {isDeepSeek ? (
+                            dsBal?.hasBalance ? (
+                              <div
+                                className="ds-balance-stack"
+                                data-deepseek-balance-card="true"
+                              >
+                                {dsBal.balances.map((b) => {
+                                  const isZero =
+                                    Number(b.total_balance) === 0;
+                                  return (
+                                    <div
+                                      className="ds-balance-item"
+                                      key={b.currency}
+                                      data-currency={b.currency}
+                                    >
+                                      <div className="ds-balance-main">
+                                        <span className="ds-balance-label">
+                                          剩余金额
+                                        </span>
+                                        <strong
+                                          className={
+                                            isZero
+                                              ? "ds-balance-amount is-zero"
+                                              : "ds-balance-amount"
+                                          }
+                                        >
+                                          {formatCurrencyAmount(
+                                            b.currency,
+                                            b.total_balance,
+                                          )}
+                                        </strong>
+                                        {dsBal.balances.length > 1 && (
+                                          <span className="tag-pill">
+                                            {b.currency}
+                                          </span>
+                                        )}
+                                      </div>
+                                      <div className="ds-balance-sub">
+                                        <span>
+                                          充值余额{" "}
+                                          {formatCurrencyAmount(
+                                            b.currency,
+                                            b.topped_up_balance,
+                                          )}
+                                        </span>
+                                        <span>
+                                          赠金余额{" "}
+                                          {formatCurrencyAmount(
+                                            b.currency,
+                                            b.granted_balance,
+                                          )}
+                                        </span>
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                                <span className="ds-balance-caption">
+                                  总可用余额已包含充值余额与赠金余额
+                                </span>
+                              </div>
+                            ) : (
+                              <div
+                                className="quota-placeholder-box"
+                                data-deepseek-balance-empty="true"
+                              >
+                                <strong>
+                                  {q?.balance_available === false
+                                    ? "余额为零"
+                                    : "余额待读取"}
+                                </strong>
+                                <p className="quota-placeholder-copy">
+                                  {activeQuotaState?.err
+                                    ? activeQuotaState.err
+                                    : activeQuotaState?.note
+                                      ? activeQuotaState.note
+                                      : deepseekStatus &&
+                                          !deepseekStatus.configured
+                                        ? "尚未配置 DeepSeek API Key，请在「平台与设置」中连接 DeepSeek API。"
+                                        : activeQuotaState?.busy
+                                          ? "正在向 DeepSeek 官方接口查询余额…"
+                                          : "尚未成功查询余额，点击右下角刷新按钮立即查询。"}
+                                </p>
+                                {(!deepseekStatus?.configured ||
+                                  activeQuotaState?.err?.includes("密钥") ||
+                                  activeQuotaState?.err?.includes("Key")) && (
+                                  <button
+                                    type="button"
+                                    className="mini-action-btn"
+                                    onClick={() => {
+                                      setSettingsOrigin({
+                                        tab: activeAgent.id,
+                                      });
+                                      setDraft(settings?.enabled ?? []);
+                                      setPageView("settings");
+                                      setError("");
+                                    }}
+                                  >
+                                    {deepseekStatus?.configured
+                                      ? "更换 API Key"
+                                      : "连接 DeepSeek API"}
+                                  </button>
+                                )}
+                              </div>
+                            )
+                          ) : activeWin && winDesc ? (
                             <>
                               <div className="quota-percent-row">
                                 <div className="quota-big-left">
@@ -3180,17 +3868,21 @@ function App() {
                                 {!isLocalSnapshot && activeQuotaState?.fresh
                                   ? `${q.source || "官方 CLI"} · 最近成功查询时间 ${formatDateTime(q.checked_at)}`
                                   : activeQuotaState?.err
-                                    ? `上次额度 · ${q.source ? `${q.source} · ` : ""}原采集时间 ${formatDateTime(q.checked_at)}`
+                                    ? isDeepSeek
+                                      ? `上次金额 · ${q.source || "DeepSeek API"} · 上次成功时间 ${formatDateTime(q.checked_at)}`
+                                      : `上次额度 · ${q.source ? `${q.source} · ` : ""}原采集时间 ${formatDateTime(q.checked_at)}`
                                     : isLocalSnapshot
                                       ? `上次额度 · ${q.source ? `${q.source} · ` : ""}快照采集时间 ${formatDateTime(q.checked_at)}`
-                                      : `上次额度 · ${q.source ? `${q.source} · ` : ""}原查询时间 ${formatDateTime(q.checked_at)}`}
+                                      : isDeepSeek
+                                        ? `上次金额 · ${q.source || "DeepSeek API"} · 最近成功查询时间 ${formatDateTime(q.checked_at)}`
+                                        : `上次额度 · ${q.source ? `${q.source} · ` : ""}原查询时间 ${formatDateTime(q.checked_at)}`}
                               </span>
                             </div>
                           )}
 
                           {activeQuotaState?.note &&
                             !activeQuotaState?.err &&
-                            activeWin && (
+                            (activeWin || dsBal?.hasBalance) && (
                               <p className="quota-note-line">
                                 {activeQuotaState.note}
                               </p>
@@ -3198,30 +3890,29 @@ function App() {
 
                           {activeCooldownActive && activeQuotaState && (
                             <p className="inline-warn" role="status">
-                              额度查询受限流保护，可于{" "}
+                              {isDeepSeek ? "余额查询" : "额度查询"}
+                              受限流保护，可于{" "}
                               {formatClockHMS(
                                 Math.ceil(activeQuotaState.retryAt / 1000),
                               )}{" "}
                               后重试（剩余{" "}
                               {formatCooldownRemaining(activeCooldownSec)}
-                              ），本地 Token 采集不受影响
+                              ），本地 Token 统计不受影响
                             </p>
                           )}
 
                           {activeQuotaState?.err &&
                             !activeCooldownActive &&
-                            activeWin && (
+                            (activeWin || dsBal?.hasBalance) && (
                               <p className="inline-warn" role="status">
                                 {activeQuotaState.err}
                               </p>
                             )}
 
-                          {/* 3-Column Token KPIs (1d / 30d / All-Time) */}
+                          {/* 3-Column Token KPIs (Today / 30d / All-Time) */}
                           <div className="token-kpi-row metrics">
                             <div className="token-kpi">
-                              <span className="section-label">
-                                近 1 天 Tokens
-                              </span>
+                              <span className="section-label">今日 Token</span>
                               <strong
                                 className={
                                   todaySummary.kind === "incomplete" ||
@@ -3265,6 +3956,46 @@ function App() {
                               </strong>
                             </div>
                           </div>
+
+                          {isDeepSeek && !dsHasVerifiedUsage && (
+                            <div
+                              className="ds-usage-notice"
+                              data-deepseek-usage-empty="true"
+                            >
+                              <div className="ds-usage-notice-text">
+                                <strong>尚无可核验的用量记录</strong>
+                                <span>
+                                  仅含 API 余额；可在设置中导入带响应 ID 与官方 usage 的记录。
+                                </span>
+                              </div>
+                              <button
+                                type="button"
+                                className="mini-action-btn"
+                                onClick={() => {
+                                  setSettingsOrigin({ tab: activeAgent.id });
+                                  setDraft(settings?.enabled ?? []);
+                                  setPageView("settings");
+                                  setError("");
+                                }}
+                              >
+                                导入记录
+                              </button>
+                            </div>
+                          )}
+
+                          {isDeepSeek &&
+                            dsHasVerifiedUsage &&
+                            (deepseekStatus?.usage_sources.length ?? 0) > 0 && (
+                              <div className="ds-source-chips">
+                                <span className="section-sub">来源：</span>
+                                {deepseekStatus?.usage_sources.map((s) => (
+                                  <span className="tag-pill" key={s.source}>
+                                    {s.label} · {s.records} 次 ·{" "}
+                                    {formatCompactTokens(s.tokens)}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
                         </div>
 
                         {/* Right Side: Account Glass Card */}
@@ -3272,19 +4003,35 @@ function App() {
                           <div className="account-top">
                             <span className="section-label">账户</span>
                             <div className="account-plan">
-                              {q?.plan
-                                ? formatPlanLabel(q.plan)
-                                : q?.account && q.account !== "未提供账号"
-                                  ? q.account
-                                  : q?.source === "官方 CLI"
-                                    ? "官方 CLI"
-                                    : activeAgent.id === "claude"
-                                      ? "离线统计"
-                                      : activeAgent.id === "antigravity"
-                                        ? "本机桌面"
-                                        : "—"}
+                              {isDeepSeek
+                                ? deepseekStatus?.configured
+                                  ? "DeepSeek API"
+                                  : deepseekStatus?.desktop_installed
+                                    ? "仅桌面端"
+                                    : "待连接 API"
+                                : q?.plan
+                                  ? formatPlanLabel(q.plan)
+                                  : q?.account && q.account !== "未提供账号"
+                                    ? q.account
+                                    : q?.source === "官方 CLI"
+                                      ? "官方 CLI"
+                                      : activeAgent.id === "claude"
+                                        ? "离线统计"
+                                        : activeAgent.id === "antigravity"
+                                          ? "本机桌面"
+                                          : "—"}
                             </div>
-                            {q?.plan && q?.account && q.account !== "未提供账号" ? (
+                            {isDeepSeek ? (
+                              <div className="account-email">
+                                {deepseekStatus?.configured
+                                  ? deepseekStatus.source === "keychain"
+                                    ? "已配置 · 系统钥匙串"
+                                    : "已配置 · 环境变量"
+                                  : "未配置 API Key"}
+                              </div>
+                            ) : q?.plan &&
+                              q?.account &&
+                              q.account !== "未提供账号" ? (
                               <div className="account-email" title={q.account}>
                                 {q.account}
                               </div>
@@ -3297,16 +4044,22 @@ function App() {
                           </div>
 
                           <div className="account-mid-row">
-                            <span className="section-label">积分</span>
+                            <span className="section-label">
+                              {isDeepSeek ? "币种" : "积分"}
+                            </span>
                             <strong>
-                              {q?.ai_credits
-                                ? `${q.ai_credits.amount.toLocaleString()}${
-                                    q.ai_credits.unit &&
-                                    q.ai_credits.unit !== "Credits"
-                                      ? ` ${q.ai_credits.unit}`
-                                      : ""
-                                  }`
-                                : "—"}
+                              {isDeepSeek
+                                ? q?.balances && q.balances.length > 0
+                                  ? q.balances.map((b) => b.currency).join(" / ")
+                                  : "—"
+                                : q?.ai_credits
+                                  ? `${q.ai_credits.amount.toLocaleString()}${
+                                      q.ai_credits.unit &&
+                                      q.ai_credits.unit !== "Credits"
+                                        ? ` ${q.ai_credits.unit}`
+                                        : ""
+                                    }`
+                                  : "—"}
                             </strong>
                           </div>
 

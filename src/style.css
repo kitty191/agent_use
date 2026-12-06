@@ -108,6 +108,7 @@
   --chart-codex: #22c55e;
   --chart-antigravity: #818cf8;
   --chart-claude: #fb923c;
+  --chart-deepseek: #38bdf8;
   --chart-other: #94a3b8;
   --shadow-card: 0 8px 24px rgba(0, 0, 0, 0.35);
   --shadow-pill: 0 1px 3px rgba(0, 0, 0, 0.4);
@@ -177,6 +178,7 @@
   --healthy-text: #15803d;
   --warn-text: #b45309;
   --danger-text: #b91c1c;
+  --chart-deepseek: #0284c7;
   --shadow-card: 0 4px 16px rgba(15, 23, 42, 0.07);
   --shadow-pill: 0 1px 3px rgba(15, 23, 42, 0.12);
 }
@@ -226,6 +228,7 @@
     --healthy-text: #15803d;
     --warn-text: #b45309;
     --danger-text: #b91c1c;
+    --chart-deepseek: #0284c7;
     --accent: #2563eb;
     --accent-hover: #1d4ed8;
     --accent-soft: rgba(37, 99, 235, 0.12);
@@ -544,6 +547,11 @@ p {
   color: #c2410c;
 }
 
+.brand-badge-icon.size-xs.brand-deepseek {
+  background: #e0f2fe;
+  color: #0369a1;
+}
+
 .brand-badge-icon.size-md {
   width: 28px;
   height: 28px;
@@ -565,6 +573,11 @@ p {
 .brand-badge-icon.size-md.brand-claude {
   background: #fff7ed;
   color: #ea580c;
+}
+
+.brand-badge-icon.size-md.brand-deepseek {
+  background: #eff6ff;
+  color: #2563eb;
 }
 
 .brand-badge-icon.size-silver,
@@ -1602,6 +1615,8 @@ p {
   color: var(--text-primary);
   font-size: 12px;
   font-weight: 560;
+  white-space: nowrap;
+  flex-shrink: 0;
   transition: background 0.15s ease;
 }
 
@@ -2275,6 +2290,219 @@ p {
   background: var(--warn-soft);
   color: var(--warn-text);
   font-size: 12px;
+}
+
+/* DeepSeek API Balance Card & Settings Controls */
+.ds-balance-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.ds-balance-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ds-balance-item + .ds-balance-item {
+  padding-top: 8px;
+  border-top: 1px solid var(--hairline);
+}
+
+.ds-balance-main {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ds-balance-label {
+  font-size: 13px;
+  font-weight: 560;
+  color: var(--text-secondary);
+}
+
+.ds-balance-amount {
+  font-size: 34px;
+  font-weight: 720;
+  letter-spacing: -0.03em;
+  line-height: 1.08;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+}
+
+.ds-balance-amount.is-zero {
+  color: var(--warn-text);
+}
+
+.ds-balance-sub {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.ds-balance-caption {
+  font-size: 11px;
+  color: var(--text-tertiary);
+}
+
+.ds-usage-notice {
+  margin-top: 10px;
+  padding: 9px 12px;
+  border-radius: 11px;
+  background: var(--subcard-bg);
+  border: 1px solid var(--subcard-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.ds-usage-notice-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ds-usage-notice-text strong {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.ds-usage-notice-text span {
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+  line-height: 1.4;
+}
+
+.ds-source-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.ds-settings-card {
+  border-radius: 13px;
+  background: var(--subcard-bg);
+  border: 1px solid var(--subcard-border);
+  padding: 13px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ds-settings-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.ds-settings-head-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.ds-settings-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ds-settings-block + .ds-settings-block {
+  padding-top: 11px;
+  border-top: 1px solid var(--hairline);
+}
+
+.ds-key-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ds-key-input,
+.ds-select {
+  border-radius: 9px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  padding: 7px 10px;
+  outline: none;
+  transition: border-color 0.15s ease;
+}
+
+.ds-key-input {
+  flex: 1 1 200px;
+  min-width: 0;
+  font-family: var(--font-mono);
+  user-select: text;
+}
+
+.ds-key-input:focus,
+.ds-select:focus {
+  border-color: var(--accent);
+}
+
+.ds-import-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ds-file-input-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.ds-feedback {
+  padding: 7px 10px;
+  border-radius: 9px;
+  font-size: 12px;
+  line-height: 1.45;
+  background: var(--healthy-soft);
+  color: var(--healthy-text);
+}
+
+.ds-feedback.is-error {
+  background: var(--danger-soft);
+  color: var(--danger-text);
+}
+
+.tag-ok {
+  color: var(--healthy-text);
+  background: var(--healthy-soft);
+  border-color: transparent;
+}
+
+.mini-action-btn.btn-danger {
+  color: var(--danger-text);
+  border-color: rgba(248, 113, 113, 0.28);
+}
+
+.mini-action-btn.btn-danger:hover:not(:disabled) {
+  background: var(--danger-soft);
 }
 
 /* Responsive adjustments */

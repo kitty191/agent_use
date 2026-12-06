@@ -41,6 +41,14 @@ pub struct CreditBalance {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BalanceInfo {
+    pub currency: String,
+    pub total_balance: String,
+    pub granted_balance: String,
+    pub topped_up_balance: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Quota {
     #[serde(default)]
     pub provider: String,
@@ -55,6 +63,10 @@ pub struct Quota {
     pub source_kind: String,
     #[serde(default)]
     pub ai_credits: Option<CreditBalance>,
+    #[serde(default)]
+    pub balance_available: Option<bool>,
+    #[serde(default)]
+    pub balances: Vec<BalanceInfo>,
     pub windows: Vec<Window>,
 }
 
@@ -389,6 +401,8 @@ fn normalize(account: &Value, limits: &Value) -> Result<Quota> {
         source: "Codex CLI app-server".into(),
         source_kind: "live_query".into(),
         ai_credits: None,
+        balance_available: None,
+        balances: Vec::new(),
         windows,
     })
 }
@@ -691,6 +705,8 @@ pub fn parse_antigravity_statusline_value_with_meta(
             source: "Antigravity CLI statusLine".into(),
             source_kind: "local_snapshot".into(),
             ai_credits: parse_ai_credits(val),
+            balance_available: None,
+            balances: Vec::new(),
             windows: grouped.into_values().collect(),
         },
         has_explicit_timestamp,
@@ -959,6 +975,8 @@ pub fn parse_antigravity_cli_usage_value(val: &Value, checked_at: i64) -> Result
         source: "官方 CLI".into(),
         source_kind: "live_query".into(),
         ai_credits,
+        balance_available: None,
+        balances: Vec::new(),
         windows,
     })
 }

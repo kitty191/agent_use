@@ -138,7 +138,17 @@ pub fn log_root(id: &str, home: &Path) -> Option<PathBuf> {
     }
 }
 
+pub fn is_deepseek_desktop_installed(home: &Path) -> bool {
+    [PathBuf::from("/Applications"), home.join("Applications")]
+        .iter()
+        .any(|p| p.join("DeepSeek.app").is_dir())
+}
+
 pub fn scan(home: &Path) -> Vec<Agent> {
+    scan_with_options(home, false)
+}
+
+pub fn scan_with_options(home: &Path, deepseek_api_configured: bool) -> Vec<Agent> {
     let mut bins: Vec<_> = env::split_paths(&env::var_os("PATH").unwrap_or_default())
         .filter(|p| p.is_absolute())
         .collect();
@@ -187,6 +197,7 @@ pub fn scan(home: &Path) -> Vec<Agent> {
             };
             let app = format!("{}.app", rule.bundle);
             let installed = binary.is_some()
+                || (rule.id == "deepseek" && deepseek_api_configured)
                 || (!rule.bundle.is_empty()
                     && [PathBuf::from("/Applications"), home.join("Applications")]
                         .iter()

@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use agent_core::{
-    discovery, history, quota,
+    deepseek, discovery, history, quota,
     store::{Settings, Store},
     usage,
 };
@@ -16,16 +16,100 @@ struct App {
     home: PathBuf,
     data_dir: PathBuf,
     explicit_statusline_path: Option<PathBuf>,
+    deepseek_key_store: Arc<dyn deepseek::DeepSeekKeyStore>,
+    deepseek_balance_url: String,
     querying: Mutex<HashSet<String>>,
     monitors: Mutex<HashMap<String, Arc<Mutex<usage::MultiMonitor>>>>,
     expanded_size: Mutex<(f64, f64)>,
 }
 
+impl App {
+    fn deepseek_configured(&self) -> bool {
+        let env_key = deepseek::env_api_key();
+        deepseek::resolve_api_key(self.deepseek_key_store.as_ref(), env_key.as_deref())
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    fn deepseek_status_snapshot(&self) -> Result<deepseek::DeepSeekStatus, String> {
+        let env_key = deepseek::env_api_key();
+        let desktop_installed = discovery::is_deepseek_desktop_installed(&self.home);
+        deepseek::status_with_store(
+            &self.db,
+            self.deepseek_key_store.as_ref(),
+            env_key.as_deref(),
+            desktop_installed,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    fn sync_deepseek_availability(&self) -> Result<Option<Settings>, String> {
+        let available =
+            self.deepseek_configured() || discovery::is_deepseek_desktop_installed(&self.home);
+        self.db
+            .sync_provider_availability("deepseek", available)
+            .map_err(|e| e.to_string())
+    }
+}
+
 #[tauri::command]
 fn load_settings(app: State<App>, rescan: bool) -> Result<Settings, String> {
-    app.db
-        .settings(rescan, || discovery::scan(&app.home))
-        .map_err(|e| e.to_string())
+    let configured = app.deepseek_configured();
+    let mut state = app
+        .db
+        .settings(rescan, || discovery::scan_with_options(&app.home, configured))
+        .map_err(|e| e.to_string())?;
+    if let Some(updated) = app.sync_deepseek_availability()? {
+        state = updated;
+    }
+    Ok(state)
+}
+
+#[tauri::command]
+fn deepseek_status(app: State<App>) -> Result<deepseek::DeepSeekStatus, String> {
+    app.deepseek_status_snapshot()
+}
+
+#[tauri::command]
+fn set_deepseek_api_key(
+    app: State<App>,
+    api_key: String,
+) -> Result<deepseek::DeepSeekMutationResponse, String> {
+    deepseek::set_api_key_with_store(&app.db, app.deepseek_key_store.as_ref(), &api_key)
+        .map_err(|e| deepseek::sanitize_secret(&e.to_string(), &api_key))?;
+    let settings = app.sync_deepseek_availability()?;
+    let status = app.deepseek_status_snapshot()?;
+    Ok(deepseek::DeepSeekMutationResponse { status, settings })
+}
+
+#[tauri::command]
+fn remove_deepseek_api_key(app: State<App>) -> Result<deepseek::DeepSeekMutationResponse, String> {
+    deepseek::remove_api_key_with_store(&app.db, app.deepseek_key_store.as_ref())
+        .map_err(|e| e.to_string())?;
+    let settings = app.sync_deepseek_availability()?;
+    let status = app.deepseek_status_snapshot()?;
+    Ok(deepseek::DeepSeekMutationResponse { status, settings })
+}
+
+#[tauri::command]
+fn import_deepseek_usage(
+    app: State<App>,
+    content: String,
+    default_source: Option<String>,
+) -> Result<deepseek::DeepSeekImportResponse, String> {
+    let source = default_source
+        .as_deref()
+        .unwrap_or(deepseek::SOURCE_OPEN_PLATFORM_API);
+    let result =
+        deepseek::import_usage_records(&app.db, &content, source).map_err(|e| e.to_string())?;
+    let settings = app.sync_deepseek_availability()?;
+    let status = app.deepseek_status_snapshot()?;
+    Ok(deepseek::DeepSeekImportResponse {
+        result,
+        status,
+        settings,
+    })
 }
 #[tauri::command]
 fn save_selection(app: State<App>, ids: Vec<String>) -> Result<Settings, String> {
@@ -70,6 +154,15 @@ fn last_quota(app: State<App>) -> Result<Option<quota::Quota>, String> {
 
 #[tauri::command]
 fn last_provider_quota(app: State<App>, id: String) -> Result<Option<quota::Quota>, String> {
+    if id == "deepseek" {
+        let env_key = deepseek::env_api_key();
+        return deepseek::cached_balance_for_current_key(
+            &app.db,
+            app.deepseek_key_store.as_ref(),
+            env_key.as_deref(),
+        )
+        .map_err(|e| e.to_string());
+    }
     app.db.cached_quota_for(&id, None).map_err(|e| e.to_string())
 }
 
@@ -152,6 +245,19 @@ async fn refresh_provider_quota_inner(
         .map_err(|e| e.to_string());
     }
 
+    if id == "deepseek" {
+        let env_key = deepseek::env_api_key();
+        return deepseek::refresh_balance_with_store(
+            &app.db,
+            app.deepseek_key_store.as_ref(),
+            env_key.as_deref(),
+            &app.deepseek_balance_url,
+            std::time::Duration::from_secs(20),
+        )
+        .await
+        .map_err(|e| e.to_string());
+    }
+
     app.db.enabled_agent(id).map_err(|e| e.to_string())?;
     let cached = app
         .db
@@ -167,6 +273,10 @@ async fn refresh_provider_quota_inner(
 }
 #[tauri::command]
 async fn local_usage(app: State<'_, App>, id: String) -> Result<usage::Usage, String> {
+    if id == "deepseek" {
+        app.db.enabled_agent("deepseek").map_err(|e| e.to_string())?;
+        return usage::saved_totals(&app.db, "deepseek").map_err(|e| e.to_string());
+    }
     let monitor = {
         let mut monitors = app.monitors.lock().map_err(|e| e.to_string())?;
         app.db.enabled_agent(&id).map_err(|e| e.to_string())?;
@@ -311,11 +421,18 @@ fn main() {
                     eprintln!("[agent-use] antigravity history repair deferred: {err}");
                 }
             }
+            let deepseek_balance_url = std::env::var("AGENT_USE_DEEPSEEK_BALANCE_URL")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| deepseek::DEFAULT_BALANCE_URL.to_string());
             app.manage(App {
                 db: Arc::new(db),
                 home,
                 data_dir: path,
                 explicit_statusline_path,
+                deepseek_key_store: Arc::new(deepseek::MacKeychainStore::new()),
+                deepseek_balance_url,
                 querying: Mutex::default(),
                 monitors: Mutex::default(),
                 expanded_size: Mutex::new((660.0, 800.0)),
@@ -325,6 +442,10 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             load_settings,
             save_selection,
+            deepseek_status,
+            set_deepseek_api_key,
+            remove_deepseek_api_key,
+            import_deepseek_usage,
             antigravity_bridge_info,
             last_quota,
             refresh_quota,

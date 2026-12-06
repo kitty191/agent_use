@@ -191,8 +191,31 @@ pub fn provider_meta(id: &str) -> (String, String) {
         "codex" => ("OpenAI Codex".into(), "次响应".into()),
         "claude" => ("Claude Code".into(), "次响应".into()),
         "antigravity" => ("Antigravity".into(), "个模型步骤".into()),
+        "deepseek" => ("DeepSeek".into(), "次响应".into()),
         other => (other.to_string(), "条记录".into()),
     }
+}
+
+fn deepseek_response_ids(db: &rusqlite::Connection) -> Result<HashSet<String>> {
+    let mut ids = HashSet::new();
+    let mut stmt = db.prepare(
+        "SELECT DISTINCT response FROM usage WHERE provider='deepseek' AND response != ''",
+    )?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    for row in rows {
+        ids.insert(row?);
+    }
+    Ok(ids)
+}
+
+fn is_cross_client_deepseek_dup(
+    prov: &str,
+    response: &str,
+    deepseek_responses: &HashSet<String>,
+) -> bool {
+    !response.is_empty()
+        && matches!(prov, "codex" | "claude")
+        && deepseek_responses.contains(response)
 }
 
 /// Computes the exact Unix timestamp (seconds) for local `00:00:00` of `date` in `tz`.
@@ -626,25 +649,32 @@ fn query_page_on_tx<Tz: TimeZone>(
             process_row(prov, at, tokens, complete, inp, cr, out, legacy);
         }
     } else {
+        // Deduplicate shared DeepSeek API response IDs across Codex/Claude and DeepSeek
+        // so a single DeepSeek request made via Codex/Claude is never counted twice.
+        let deepseek_responses = deepseek_response_ids(db)?;
         let mut stmt = db.prepare(
-            "SELECT provider, at, tokens, complete, input_tokens, cache_read_tokens, output_tokens, legacy
+            "SELECT provider, response, at, tokens, complete, input_tokens, cache_read_tokens, output_tokens, legacy
              FROM usage
              WHERE at>=?1 AND at<?2",
         )?;
         let rows = stmt.query_map(params![window_start_sec, window_end_sec], |r| {
             Ok((
                 r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
+                r.get::<_, String>(1)?,
                 r.get::<_, i64>(2)?,
                 r.get::<_, i64>(3)?,
-                r.get::<_, Option<i64>>(4)?,
+                r.get::<_, i64>(4)?,
                 r.get::<_, Option<i64>>(5)?,
                 r.get::<_, Option<i64>>(6)?,
-                r.get::<_, i64>(7)?,
+                r.get::<_, Option<i64>>(7)?,
+                r.get::<_, i64>(8)?,
             ))
         })?;
         for row in rows {
-            let (prov, at, tokens, complete, inp, cr, out, legacy) = row?;
+            let (prov, response, at, tokens, complete, inp, cr, out, legacy) = row?;
+            if is_cross_client_deepseek_dup(&prov, &response, &deepseek_responses) {
+                continue;
+            }
             process_row(prov, at, tokens, complete, inp, cr, out, legacy);
         }
     }
@@ -833,23 +863,34 @@ pub fn dashboard_stats_with_tz<Tz: TimeZone>(
             .map(|s| s.enabled.into_iter().collect())
             .unwrap_or_default();
         if !enabled_set.is_empty() {
+            // Only deduplicate Codex/Claude against DeepSeek when DeepSeek itself is enabled in Overview.
+            let deepseek_responses = if enabled_set.contains("deepseek") {
+                deepseek_response_ids(&tx)?
+            } else {
+                HashSet::new()
+            };
             let mut stmt = tx.prepare(
-                "SELECT provider, at, tokens, complete, legacy FROM usage",
+                "SELECT provider, response, at, tokens, complete, legacy FROM usage",
             )?;
             let rows = stmt.query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(1)?,
                     r.get::<_, i64>(2)?,
                     r.get::<_, i64>(3)?,
                     r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
                 ))
             })?;
             for row in rows {
-                let (prov, at, tokens, complete, legacy) = row?;
-                if enabled_set.contains(&prov) {
-                    process(at, tokens, complete, legacy);
+                let (prov, response, at, tokens, complete, legacy) = row?;
+                if !enabled_set.contains(&prov) {
+                    continue;
                 }
+                if is_cross_client_deepseek_dup(&prov, &response, &deepseek_responses) {
+                    continue;
+                }
+                process(at, tokens, complete, legacy);
             }
         }
     }

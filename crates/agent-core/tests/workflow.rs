@@ -1,5 +1,6 @@
 use agent_core::{
-    discovery::Agent,
+    deepseek,
+    discovery::{self, Agent},
     history::{self, Granularity},
     quota,
     store::Store,
@@ -943,7 +944,7 @@ fn legacy_db_upgrade_backfills_antigravity_preserves_deleted_logs_and_keeps_code
     {
         let con = store.connect()?;
         let ver: i32 = con.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        assert_eq!(ver, 6);
+        assert_eq!(ver, 7);
         assert!(store.antigravity_repair_pending()?);
         let codex_cursor_fp: String = con.query_row(
             "SELECT fingerprint FROM cursors WHERE provider='codex'",
@@ -2630,6 +2631,8 @@ fn v5_to_v6_migrates_legacy_codex_quota_and_isolates_per_platform_and_account() 
         source: "Antigravity CLI statusLine".into(),
         source_kind: "local_snapshot".into(),
         ai_credits: None,
+        balance_available: None,
+        balances: Vec::new(),
         windows: vec![quota::Window {
             pool: "gemini-shared".into(),
             minutes: Some(300),
@@ -4981,5 +4984,539 @@ async fn statusline_refreshes_changed_local_quota_and_preserves_named_account() 
             );
         }
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn deepseek_balance_mock_http_covers_normal_zero_invalid_replace_offline_and_secret_hygiene(
+) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir()?;
+    let mock_reply_path = dir.path().join("mock_reply.json");
+    let mock_audit_path = dir.path().join("mock_audit.jsonl");
+    let mock_curl = dir.path().join("mock-curl");
+    fs::write(
+        &mock_curl,
+        format!(
+            r#"#!/usr/bin/env python3
+import json, pathlib, sys
+stdin_cfg = sys.stdin.read()
+audit = {{"argv": sys.argv[1:], "stdin": stdin_cfg}}
+with open({audit:?}, "a", encoding="utf-8") as f:
+    f.write(json.dumps(audit) + "\n")
+reply = json.loads(pathlib.Path({reply:?}).read_text(encoding="utf-8"))
+exit_code = int(reply.get("exit_code", 0))
+if exit_code != 0:
+    sys.stderr.write(reply.get("stderr", "curl transport error"))
+    sys.exit(exit_code)
+body = reply.get("body", "")
+status = int(reply.get("status", 200))
+sys.stdout.write(f"{{body}}\n{{status}}")
+"#,
+            audit = mock_audit_path.to_string_lossy(),
+            reply = mock_reply_path.to_string_lossy()
+        ),
+    )?;
+    fs::set_permissions(&mock_curl, fs::Permissions::from_mode(0o700))?;
+
+    let set_reply = |val: serde_json::Value| -> anyhow::Result<()> {
+        fs::write(&mock_reply_path, val.to_string())?;
+        Ok(())
+    };
+    let last_audit = || -> anyhow::Result<serde_json::Value> {
+        let content = fs::read_to_string(&mock_audit_path)?;
+        let last = content.lines().last().expect("expected mock curl invocation");
+        Ok(serde_json::from_str(last)?)
+    };
+
+    let mock_url = deepseek::DEFAULT_BALANCE_URL;
+    let db_path = dir.path().join("deepseek_balance.sqlite");
+    let store = Store::open(&db_path)?;
+    let key_store = deepseek::MemoryKeyStore::with_key(None);
+
+    // Without DeepSeek.app or API key, deepseek starts missing; configuring key makes it available & selectable.
+    let initial = store.settings(false, || discovery::scan_with_options(dir.path(), false))?;
+    assert_eq!(
+        initial
+            .agents
+            .iter()
+            .find(|a| a.id == "deepseek")
+            .unwrap()
+            .status,
+        "missing"
+    );
+
+    let key1 = "sk-ds-secret-acct-one-99999";
+    deepseek::set_api_key_with_store(&store, &key_store, key1)?;
+    let synced = store.sync_provider_availability("deepseek", true)?.unwrap();
+    assert_eq!(
+        synced
+            .agents
+            .iter()
+            .find(|a| a.id == "deepseek")
+            .unwrap()
+            .status,
+        "installed"
+    );
+    store.select(vec!["deepseek".into()])?;
+
+    // 1. Normal balance: total 12.34, topped_up 10.00, granted 2.34 (no percentage / windows / countdown).
+    set_reply(json!({
+        "status": 200,
+        "body": json!({
+            "is_available": true,
+            "balance_infos": [{
+                "currency": "CNY",
+                "total_balance": "12.34",
+                "granted_balance": "2.34",
+                "topped_up_balance": "10.00"
+            }]
+        }).to_string()
+    }))?;
+    let res1 = deepseek::refresh_balance_with_curl_bin(
+        &store,
+        &key_store,
+        None,
+        &mock_curl,
+        mock_url,
+        Duration::from_secs(5),
+    )
+    .await?;
+    assert!(res1.fresh, "expected fresh balance, got: {res1:?}");
+    assert!(res1.error.is_none());
+    let q1 = res1.quota.expect("balance quota should exist");
+    assert!(q1.windows.is_empty(), "DeepSeek must never invent quota windows or percentages");
+    assert_eq!(q1.balance_available, Some(true));
+    assert_eq!(
+        q1.balances,
+        vec![quota::BalanceInfo {
+            currency: "CNY".into(),
+            total_balance: "12.34".into(),
+            granted_balance: "2.34".into(),
+            topped_up_balance: "10.00".into(),
+        }]
+    );
+    // Secret hygiene: API key passed via stdin config, NEVER in process argv!
+    let audit1 = last_audit()?;
+    assert!(
+        !audit1["argv"].to_string().contains(key1),
+        "API Key must NEVER appear in process argv"
+    );
+    assert!(
+        audit1["stdin"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("Authorization: Bearer {key1}")),
+        "Authorization header must be piped via curl --config -"
+    );
+
+    // Verify persistence across DB reopen AND strict secret hygiene (key NEVER appears in SQLite file bytes).
+    let reopened = Store::open(&db_path)?;
+    let cached1 = deepseek::cached_balance_for_current_key(&reopened, &key_store, None)?
+        .expect("cached DeepSeek balance should survive restart");
+    assert_eq!(cached1.balances, q1.balances);
+    let sqlite_bytes = fs::read(&db_path)?;
+    assert!(
+        !sqlite_bytes
+            .windows(key1.len())
+            .any(|w| w == key1.as_bytes()),
+        "Raw DeepSeek API Key must NEVER be persisted in SQLite"
+    );
+
+    // 2. Refresh failure (offline / curl exit code 7) preserves previous cached 12.34 balance & original checked_at.
+    set_reply(json!({
+        "exit_code": 7,
+        "stderr": format!("curl: (7) Failed to connect for key {key1}")
+    }))?;
+    let res_offline = deepseek::refresh_balance_with_curl_bin(
+        &store,
+        &key_store,
+        None,
+        &mock_curl,
+        mock_url,
+        Duration::from_secs(5),
+    )
+    .await?;
+    assert!(!res_offline.fresh);
+    assert!(res_offline.error.as_deref().unwrap().contains("无法连接"));
+    assert!(!res_offline.error.as_deref().unwrap().contains(key1));
+    let fallback_q = res_offline.quota.expect("previous cached balance must be preserved on error");
+    assert_eq!(fallback_q.balances[0].total_balance, "12.34");
+    assert_eq!(fallback_q.checked_at, q1.checked_at);
+
+    // 3. Rate limit (HTTP 429) triggers 300s cooldown and keeps cached balance.
+    set_reply(json!({
+        "status": 429,
+        "body": json!({"error": {"message": "rate limit"}}).to_string()
+    }))?;
+    let res_429 = deepseek::refresh_balance_with_curl_bin(
+        &store,
+        &key_store,
+        None,
+        &mock_curl,
+        mock_url,
+        Duration::from_secs(5),
+    )
+    .await?;
+    assert!(!res_429.fresh);
+    assert_eq!(res_429.retry_after_secs, Some(300));
+    assert_eq!(res_429.quota.unwrap().balances[0].total_balance, "12.34");
+
+    // 4. Multi-currency response preserves each currency separately.
+    set_reply(json!({
+        "status": 200,
+        "body": json!({
+            "is_available": true,
+            "balance_infos": [
+                {"currency": "CNY", "total_balance": "12.34", "granted_balance": "2.34", "topped_up_balance": "10.00"},
+                {"currency": "USD", "total_balance": "5.50", "granted_balance": "0.50", "topped_up_balance": "5.00"}
+            ]
+        }).to_string()
+    }))?;
+    let res_multi = deepseek::refresh_balance_with_curl_bin(
+        &store,
+        &key_store,
+        None,
+        &mock_curl,
+        mock_url,
+        Duration::from_secs(5),
+    )
+    .await?;
+    assert_eq!(res_multi.quota.as_ref().unwrap().balances.len(), 2);
+    assert_eq!(res_multi.quota.as_ref().unwrap().balances[1].currency, "USD");
+    assert_eq!(res_multi.quota.as_ref().unwrap().balances[1].total_balance, "5.50");
+
+    // 5. Zero balance response is stored and displayed as 0.00 (never replaced by fake % or old balance).
+    set_reply(json!({
+        "status": 200,
+        "body": json!({
+            "is_available": false,
+            "balance_infos": [{
+                "currency": "CNY",
+                "total_balance": "0.00",
+                "granted_balance": "0.00",
+                "topped_up_balance": "0.00"
+            }]
+        }).to_string()
+    }))?;
+    let res_zero = deepseek::refresh_balance_with_curl_bin(
+        &store,
+        &key_store,
+        None,
+        &mock_curl,
+        mock_url,
+        Duration::from_secs(5),
+    )
+    .await?;
+    assert!(res_zero.fresh);
+    let q_zero = res_zero.quota.unwrap();
+    assert_eq!(q_zero.balance_available, Some(false));
+    assert_eq!(q_zero.balances[0].total_balance, "0.00");
+
+    // 6. Replacing API key immediately clears old account's cached balance; invalid key returns 401 cleanly.
+    let key_invalid = "sk-ds-invalid-secret-88888";
+    deepseek::set_api_key_with_store(&store, &key_store, key_invalid)?;
+    assert!(
+        deepseek::cached_balance_for_current_key(&store, &key_store, None)?.is_none(),
+        "replacing API key must clear old account balance immediately"
+    );
+    set_reply(json!({
+        "status": 401,
+        "body": json!({"error": {"message": "invalid api key"}}).to_string()
+    }))?;
+    let res_401 = deepseek::refresh_balance_with_curl_bin(
+        &store,
+        &key_store,
+        None,
+        &mock_curl,
+        mock_url,
+        Duration::from_secs(5),
+    )
+    .await?;
+    assert!(!res_401.fresh);
+    assert!(res_401.quota.is_none());
+    let err401 = res_401.error.unwrap();
+    assert!(err401.contains("无效") || err401.contains("失效"));
+    assert!(!err401.contains(key_invalid));
+
+    // 7. Replacing with valid account 2 queries new balance; removing key clears cache; env fallback works.
+    let key2 = "sk-ds-secret-acct-two-77777";
+    deepseek::set_api_key_with_store(&store, &key_store, key2)?;
+    set_reply(json!({
+        "status": 200,
+        "body": json!({
+            "is_available": true,
+            "balance_infos": [{
+                "currency": "CNY",
+                "total_balance": "88.80",
+                "granted_balance": "0.00",
+                "topped_up_balance": "88.80"
+            }]
+        }).to_string()
+    }))?;
+    let res2 = deepseek::refresh_balance_with_curl_bin(
+        &store,
+        &key_store,
+        None,
+        &mock_curl,
+        mock_url,
+        Duration::from_secs(5),
+    )
+    .await?;
+    assert_eq!(res2.quota.unwrap().balances[0].total_balance, "88.80");
+
+    deepseek::remove_api_key_with_store(&store, &key_store)?;
+    assert!(store.cached_quota_for("deepseek", None)?.is_none());
+    let st_removed = deepseek::status_with_store(&store, &key_store, None, false)?;
+    assert!(!st_removed.configured);
+    assert_eq!(st_removed.source, "none");
+
+    // Env var fallback works without Keychain entry.
+    let st_env = deepseek::status_with_store(&store, &key_store, Some("sk-ds-env-66666"), false)?;
+    assert!(st_env.configured);
+    assert_eq!(st_env.source, "env");
+    let res_env = deepseek::refresh_balance_with_curl_bin(
+        &store,
+        &key_store,
+        Some("sk-ds-env-66666"),
+        &mock_curl,
+        mock_url,
+        Duration::from_secs(5),
+    )
+    .await?;
+    assert!(res_env.fresh);
+    assert_eq!(res_env.quota.unwrap().balances[0].total_balance, "88.80");
+
+    Ok(())
+}
+
+#[test]
+fn deepseek_usage_import_accounting_dedup_reopen_disable_and_codex_overlap() -> anyhow::Result<()> {
+    use chrono::{FixedOffset, NaiveDate};
+
+    let tz = FixedOffset::east_opt(8 * 3600).unwrap();
+    let today = NaiveDate::from_ymd_opt(2026, 12, 6).unwrap();
+
+    // Protocol verification without total_tokens: cache hit & reasoning subfields must NEVER be double-counted,
+    // and SSE streaming chunks with the same response_id keep only the final usage.
+    let proto_sample = [
+        // Chat Completions without total_tokens: prompt=1000 (includes cache hit 800 + miss 200), completion=200 (includes reasoning 120) -> 1200!
+        json!({
+            "id": "chatcmpl-proto-chat",
+            "created": 1796520000,
+            "usage": {
+                "prompt_tokens": 1000,
+                "prompt_cache_hit_tokens": 800,
+                "prompt_cache_miss_tokens": 200,
+                "completion_tokens": 200,
+                "completion_tokens_details": {"reasoning_tokens": 120}
+            }
+        })
+        .to_string(),
+        // Responses API without total_tokens: input=1000 (includes cached 800), output=200 (includes reasoning 50) -> 1200!
+        json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp-proto-responses",
+                "created_at": 1796520010,
+                "usage": {
+                    "input_tokens": 1000,
+                    "input_tokens_details": {"cached_tokens": 800},
+                    "output_tokens": 200,
+                    "output_tokens_details": {"reasoning_tokens": 50}
+                }
+            }
+        })
+        .to_string(),
+        // Streaming SSE chunks with identical id: only final usage (500) is kept!
+        format!(
+            "data: {}",
+            json!({"id":"chatcmpl-stream-1","created":1796520020,"usage":{"prompt_tokens":300,"completion_tokens":50,"total_tokens":350}})
+        ),
+        format!(
+            "data: {}",
+            json!({"id":"chatcmpl-stream-1","created":1796520021,"usage":{"prompt_tokens":300,"completion_tokens":200,"total_tokens":500}})
+        ),
+        "data: [DONE]".to_string(),
+    ]
+    .join("\n");
+    let (proto_recs, proto_skipped) =
+        deepseek::parse_usage_records(&proto_sample, deepseek::SOURCE_OPEN_PLATFORM_API)?;
+    assert_eq!(proto_skipped, 0);
+    assert_eq!(proto_recs.len(), 3);
+    assert_eq!(proto_recs[0].tokens, 1200);
+    assert_eq!(proto_recs[1].tokens, 1200);
+    assert_eq!(proto_recs[2].tokens, 500);
+
+    // Acceptance check 2: yesterday 900 tokens + today 1,200 tokens (input 1,000 incl. cache hit 800, output 200).
+    let dir = tempdir()?;
+    let db_path = dir.path().join("deepseek_usage.sqlite");
+    let store = Store::open(&db_path)?;
+    store.settings(false, || {
+        vec![agent("codex", "installed"), agent("deepseek", "installed")]
+    })?;
+    // Enable ONLY DeepSeek first.
+    store.select(vec!["deepseek".into()])?;
+
+    let dataset = [
+        json!({
+            "id": "chatcmpl-ds-yesterday",
+            "timestamp": "2026-12-05T15:00:00+08:00",
+            "source": "open_platform_api",
+            "usage": {
+                "prompt_tokens": 700,
+                "completion_tokens": 200,
+                "total_tokens": 900
+            }
+        })
+        .to_string(),
+        json!({
+            "id": "chatcmpl-ds-today",
+            "timestamp": "2026-12-06T10:30:00+08:00",
+            "source": "open_platform_api",
+            "usage": {
+                "prompt_tokens": 1000,
+                "prompt_cache_hit_tokens": 800,
+                "prompt_cache_miss_tokens": 200,
+                "completion_tokens": 200,
+                "total_tokens": 1200
+            }
+        })
+        .to_string(),
+    ]
+    .join("\n");
+
+    let imp1 =
+        deepseek::import_usage_records(&store, &dataset, deepseek::SOURCE_OPEN_PLATFORM_API)?;
+    assert_eq!(imp1.imported, 2);
+    assert_eq!(imp1.duplicates, 0);
+    assert_eq!(imp1.total_tokens_imported, 2100);
+
+    let ov1 = history::dashboard_stats_with_tz(&store, None, today, &tz)?;
+    assert_eq!(ov1.tokens_1d, Some(1200));
+    assert_eq!(ov1.tokens_30d, Some(2100));
+    assert_eq!(ov1.tokens_total, Some(2100));
+
+    let ds1 = history::dashboard_stats_with_tz(&store, Some("deepseek"), today, &tz)?;
+    assert_eq!(ds1.tokens_1d, Some(1200));
+    assert_eq!(ds1.tokens_30d, Some(2100));
+    assert_eq!(ds1.tokens_total, Some(2100));
+
+    // Re-importing the exact same file & reopening DB must keep counts identical.
+    let imp2 =
+        deepseek::import_usage_records(&store, &dataset, deepseek::SOURCE_OPEN_PLATFORM_API)?;
+    assert_eq!(imp2.imported, 0);
+    assert_eq!(imp2.duplicates, 2);
+    assert_eq!(imp2.total_tokens_imported, 0);
+
+    let reopened = Store::open(&db_path)?;
+    let ov_reopen = history::dashboard_stats_with_tz(&reopened, None, today, &tz)?;
+    assert_eq!(ov_reopen.tokens_1d, Some(1200));
+    assert_eq!(ov_reopen.tokens_30d, Some(2100));
+    assert_eq!(ov_reopen.tokens_total, Some(2100));
+
+    // Disabling DeepSeek removes its 2,100 tokens from Overview, while History keeps all records queryable.
+    reopened.select(vec![])?;
+    let ov_disabled = history::dashboard_stats_with_tz(&reopened, None, today, &tz)?;
+    assert_eq!(ov_disabled.tokens_1d, None);
+    assert_eq!(ov_disabled.tokens_30d, None);
+    assert_eq!(ov_disabled.tokens_total, None);
+
+    let hist_all = history::query_with_tz(
+        &reopened,
+        Granularity::Month,
+        0,
+        None,
+        None,
+        None,
+        today,
+        &tz,
+    )?;
+    assert_eq!(hist_all.summary.verified_tokens, Some(2100));
+    assert!(hist_all
+        .available_providers
+        .iter()
+        .any(|p| p.id == "deepseek" && !p.enabled));
+    let hist_ds = history::query_with_tz(
+        &reopened,
+        Granularity::Month,
+        0,
+        Some("deepseek"),
+        None,
+        None,
+        today,
+        &tz,
+    )?;
+    assert_eq!(hist_ds.summary.verified_tokens, Some(2100));
+
+    // Cross-client deduplication: Codex calls DeepSeek with response_id `resp-shared-codex-ds` (1,200 tokens),
+    // and the same response is also imported under DeepSeek (third_party_client).
+    // With BOTH Codex and DeepSeek enabled, Overview and History all-providers must NOT double-count it!
+    reopened.select(vec!["codex".into(), "deepseek".into()])?;
+    let ts_shared =
+        chrono::DateTime::parse_from_rfc3339("2026-12-06T14:00:00+08:00")?.timestamp();
+    reopened.connect()?.execute(
+        "INSERT INTO usage(provider,session,response,at,tokens,at_ns,complete,legacy)
+         VALUES('codex','codex-s1','resp-shared-codex-ds',?1,1200,?2,1,0)",
+        rusqlite::params![ts_shared, ts_shared * 1_000_000_000],
+    )?;
+
+    let shared_import = json!({
+        "type": "token_usage_record",
+        "timestamp": "2026-12-06T14:00:00+08:00",
+        "payload": {
+            "session_id": "codex-s1",
+            "response_id": "resp-shared-codex-ds",
+            "model": "deepseek-chat",
+            "usage": {"prompt_tokens": 1000, "completion_tokens": 200, "total_tokens": 1200}
+        }
+    })
+    .to_string();
+    let imp_shared = deepseek::import_usage_records(
+        &reopened,
+        &shared_import,
+        deepseek::SOURCE_THIRD_PARTY_CLIENT,
+    )?;
+    assert_eq!(imp_shared.imported, 1);
+    assert_eq!(imp_shared.cross_client_overlaps, 1);
+
+    // Overview: yesterday 900 + today 1,200 (direct) + today 1,200 (shared ONCE, not twice!) = today 2,400, total 3,300!
+    let ov_both = history::dashboard_stats_with_tz(&reopened, None, today, &tz)?;
+    assert_eq!(ov_both.tokens_1d, Some(2400));
+    assert_eq!(ov_both.tokens_30d, Some(3300));
+    assert_eq!(ov_both.tokens_total, Some(3300));
+
+    // History "全部有历史平台" also counts shared request ONCE (3,300), while individual tabs show their own totals.
+    let hist_both = history::query_with_tz(
+        &reopened,
+        Granularity::Month,
+        0,
+        None,
+        None,
+        None,
+        today,
+        &tz,
+    )?;
+    assert_eq!(hist_both.summary.verified_tokens, Some(3300));
+    let sum_providers: i64 = hist_both
+        .summary
+        .providers
+        .iter()
+        .filter_map(|p| p.verified_tokens)
+        .sum();
+    assert_eq!(sum_providers, 3300);
+
+    // Source breakdown cleanly separates 开放平台 API (2,100) and 第三方客户端 (1,200).
+    let sources = deepseek::usage_source_summaries(&reopened)?;
+    assert_eq!(sources.len(), 2);
+    assert!(sources
+        .iter()
+        .any(|s| s.source == "open_platform_api" && s.label == "开放平台 API" && s.tokens == 2100));
+    assert!(sources
+        .iter()
+        .any(|s| s.source == "third_party_client" && s.label == "第三方客户端" && s.tokens == 1200));
+
     Ok(())
 }

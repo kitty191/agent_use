@@ -1,0 +1,1085 @@
+use crate::{
+    quota::{stable_account_id, BalanceInfo, Quota, QuotaRefreshResult},
+    store::Store,
+};
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use rusqlite::params;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, HashMap},
+    io::Write as _,
+    path::Path,
+    process::{Command as StdCommand, Stdio},
+    sync::Mutex,
+    time::Duration,
+};
+use tokio::{io::AsyncWriteExt, process::Command as TokioCommand, time::timeout};
+
+pub const DEFAULT_BALANCE_URL: &str = "https://api.deepseek.com/user/balance";
+pub const KEYCHAIN_SERVICE: &str = "dev.agentuse.desktop.deepseek";
+pub const KEYCHAIN_ACCOUNT: &str = "api_key";
+
+pub const SOURCE_OPEN_PLATFORM_API: &str = "open_platform_api";
+pub const SOURCE_THIRD_PARTY_CLIENT: &str = "third_party_client";
+pub const SOURCE_WEB_OR_DESKTOP: &str = "web_or_desktop";
+
+pub fn source_display_name(code: &str) -> &'static str {
+    match code {
+        SOURCE_THIRD_PARTY_CLIENT => "第三方客户端",
+        SOURCE_WEB_OR_DESKTOP => "网页/桌面聊天",
+        _ => "开放平台 API",
+    }
+}
+
+pub fn normalize_source_code(raw: Option<&str>, default_source: &str) -> &'static str {
+    let pick = |s: &str| -> Option<&'static str> {
+        let lower = s.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return None;
+        }
+        if lower.contains("third_party")
+            || lower.contains("client")
+            || lower.contains("codex")
+            || lower.contains("claude")
+            || lower.contains("cherry")
+            || lower.contains("chatbox")
+            || lower.contains("cursor")
+            || lower.contains("opencode")
+            || lower.contains("第三方")
+        {
+            return Some(SOURCE_THIRD_PARTY_CLIENT);
+        }
+        if lower.contains("web")
+            || lower.contains("desktop")
+            || lower.contains("chat_export")
+            || lower.contains("网页")
+            || lower.contains("桌面")
+        {
+            return Some(SOURCE_WEB_OR_DESKTOP);
+        }
+        if lower.contains("api")
+            || lower.contains("open_platform")
+            || lower.contains("platform")
+            || lower.contains("开放平台")
+        {
+            return Some(SOURCE_OPEN_PLATFORM_API);
+        }
+        None
+    };
+    raw.and_then(pick)
+        .or_else(|| pick(default_source))
+        .unwrap_or(SOURCE_OPEN_PLATFORM_API)
+}
+
+pub trait DeepSeekKeyStore: Send + Sync {
+    fn get_stored(&self) -> Result<Option<String>>;
+    fn set_stored(&self, key: &str) -> Result<()>;
+    fn delete_stored(&self) -> Result<()>;
+}
+
+#[derive(Default)]
+pub struct MacKeychainStore {
+    service: String,
+    account: String,
+}
+
+impl MacKeychainStore {
+    pub fn new() -> Self {
+        Self {
+            service: KEYCHAIN_SERVICE.to_string(),
+            account: KEYCHAIN_ACCOUNT.to_string(),
+        }
+    }
+}
+
+fn validate_api_key(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    ensure!(!trimmed.is_empty(), "DeepSeek API Key 不能为空");
+    ensure!(
+        !trimmed.chars().any(|c| c.is_control()),
+        "DeepSeek API Key 包含无效控制字符"
+    );
+    Ok(trimmed.to_string())
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn decode_keychain_secret_output(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(hex_body) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+        if hex_body.len() % 2 == 0 && hex_body.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let mut bytes = Vec::with_capacity(hex_body.len() / 2);
+            let mut ok = true;
+            for chunk in hex_body.as_bytes().chunks_exact(2) {
+                let Ok(s) = std::str::from_utf8(chunk) else {
+                    ok = false;
+                    break;
+                };
+                if let Ok(val) = u8::from_str_radix(s, 16) {
+                    bytes.push(val);
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                if let Ok(decoded) = String::from_utf8(bytes) {
+                    return decoded.trim().to_string();
+                }
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+pub fn sanitize_secret(message: &str, secret: &str) -> String {
+    let trimmed = secret.trim();
+    if trimmed.is_empty() {
+        return message.to_string();
+    }
+    message.replace(trimmed, "[已隐藏]")
+}
+
+impl DeepSeekKeyStore for MacKeychainStore {
+    fn get_stored(&self) -> Result<Option<String>> {
+        let out = StdCommand::new("/usr/bin/security")
+            .args([
+                "find-generic-password",
+                "-s",
+                &self.service,
+                "-a",
+                &self.account,
+                "-w",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .context("无法调用 macOS 系统钥匙串读取 DeepSeek API Key")?;
+
+        if out.status.code() == Some(44) {
+            return Ok(None);
+        }
+        if !out.status.success() {
+            bail!("无法从 macOS 系统钥匙串读取 DeepSeek API Key，请检查钥匙串访问权限");
+        }
+        let secret = decode_keychain_secret_output(&String::from_utf8_lossy(&out.stdout));
+        if secret.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(secret))
+        }
+    }
+
+    fn set_stored(&self, key: &str) -> Result<()> {
+        let clean = validate_api_key(key)?;
+        let hex = encode_hex(clean.as_bytes());
+        // Pass command via stdin (`security -i`) so the secret NEVER appears in process argv!
+        let mut child = StdCommand::new("/usr/bin/security")
+            .arg("-i")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("无法调用 macOS 系统钥匙串保存 DeepSeek API Key")?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let cmd_line = format!(
+                "add-generic-password -U -s {} -a {} -l \"Agent Use DeepSeek API Key\" -X {}\n",
+                self.service, self.account, hex
+            );
+            stdin
+                .write_all(cmd_line.as_bytes())
+                .context("写入 macOS 系统钥匙串失败")?;
+        }
+        let out = child
+            .wait_with_output()
+            .context("等待 macOS 系统钥匙串保存完成失败")?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if !out.status.success() || stderr.contains("security:") {
+            bail!("保存 DeepSeek API Key 到 macOS 系统钥匙串失败，请确认登录钥匙串已解锁");
+        }
+        Ok(())
+    }
+
+    fn delete_stored(&self) -> Result<()> {
+        let out = StdCommand::new("/usr/bin/security")
+            .args([
+                "delete-generic-password",
+                "-s",
+                &self.service,
+                "-a",
+                &self.account,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .context("无法调用 macOS 系统钥匙串移除 DeepSeek API Key")?;
+        if out.status.code() == Some(44) || out.status.success() {
+            return Ok(());
+        }
+        bail!("从 macOS 系统钥匙串移除 DeepSeek API Key 失败")
+    }
+}
+
+/// In-memory credential store for deterministic tests (never touches the user's real macOS Keychain).
+#[derive(Default)]
+pub struct MemoryKeyStore {
+    inner: Mutex<Option<String>>,
+}
+
+impl MemoryKeyStore {
+    pub fn with_key(key: Option<&str>) -> Self {
+        Self {
+            inner: Mutex::new(key.map(|s| s.to_string())),
+        }
+    }
+}
+
+impl DeepSeekKeyStore for MemoryKeyStore {
+    fn get_stored(&self) -> Result<Option<String>> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow!("密钥存储锁异常"))?;
+        Ok(guard.clone())
+    }
+
+    fn set_stored(&self, key: &str) -> Result<()> {
+        let clean = validate_api_key(key)?;
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow!("密钥存储锁异常"))?;
+        *guard = Some(clean);
+        Ok(())
+    }
+
+    fn delete_stored(&self) -> Result<()> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow!("密钥存储锁异常"))?;
+        *guard = None;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeepSeekSourceSummary {
+    pub source: String,
+    pub label: String,
+    pub records: i64,
+    pub tokens: i64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct DeepSeekMutationResponse {
+    pub status: DeepSeekStatus,
+    pub settings: Option<crate::store::Settings>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct DeepSeekImportResponse {
+    pub result: DeepSeekImportResult,
+    pub status: DeepSeekStatus,
+    pub settings: Option<crate::store::Settings>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeepSeekStatus {
+    pub configured: bool,
+    /// "keychain" | "env" | "none"
+    pub source: String,
+    pub desktop_installed: bool,
+    pub usage_sources: Vec<DeepSeekSourceSummary>,
+}
+
+pub fn env_api_key() -> Option<String> {
+    std::env::var("DEEPSEEK_API_KEY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub fn resolve_api_key(
+    key_store: &dyn DeepSeekKeyStore,
+    env_override: Option<&str>,
+) -> Result<Option<(String, &'static str)>> {
+    if let Some(k) = key_store.get_stored()? {
+        let trimmed = k.trim();
+        if !trimmed.is_empty() {
+            return Ok(Some((trimmed.to_string(), "keychain")));
+        }
+    }
+    if let Some(env_k) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(Some((env_k.to_string(), "env")));
+    }
+    Ok(None)
+}
+
+pub fn key_fingerprint(api_key: &str) -> Option<String> {
+    stable_account_id("deepseek", api_key)
+}
+
+pub fn status_with_store(
+    store: &Store,
+    key_store: &dyn DeepSeekKeyStore,
+    env_override: Option<&str>,
+    desktop_installed: bool,
+) -> Result<DeepSeekStatus> {
+    let resolved = resolve_api_key(key_store, env_override)?;
+    let (configured, source) = match resolved {
+        Some((_, src)) => (true, src.to_string()),
+        None => (false, "none".to_string()),
+    };
+    let usage_sources = usage_source_summaries(store)?;
+    Ok(DeepSeekStatus {
+        configured,
+        source,
+        desktop_installed,
+        usage_sources,
+    })
+}
+
+pub fn set_api_key_with_store(
+    store: &Store,
+    key_store: &dyn DeepSeekKeyStore,
+    api_key: &str,
+) -> Result<()> {
+    key_store.set_stored(api_key)?;
+    // Always wipe previous account's cached balance whenever key is configured/replaced.
+    store.clear_quota_for("deepseek")?;
+    Ok(())
+}
+
+pub fn remove_api_key_with_store(
+    store: &Store,
+    key_store: &dyn DeepSeekKeyStore,
+) -> Result<()> {
+    key_store.delete_stored()?;
+    // Always wipe previous account's cached balance whenever key is removed.
+    store.clear_quota_for("deepseek")?;
+    Ok(())
+}
+
+fn parse_amount_string(val: Option<&Value>, field: &str) -> Result<String> {
+    let v = val.with_context(|| format!("DeepSeek 余额响应缺少字段 {field}"))?;
+    if let Some(raw) = v.as_str() {
+        let trimmed = raw.trim();
+        let parsed: f64 = trimmed
+            .parse()
+            .with_context(|| format!("DeepSeek 余额字段 {field} 数值无效"))?;
+        ensure!(
+            parsed.is_finite() && parsed >= 0.0,
+            "DeepSeek 余额字段 {field} 超出有效范围"
+        );
+        return Ok(trimmed.to_string());
+    }
+    if let Some(n) = v.as_f64() {
+        ensure!(
+            n.is_finite() && n >= 0.0,
+            "DeepSeek 余额字段 {field} 超出有效范围"
+        );
+        return Ok(format!("{n:.2}"));
+    }
+    bail!("DeepSeek 余额字段 {field} 格式无效")
+}
+
+/// Parses official `GET https://api.deepseek.com/user/balance` JSON response strictly without
+/// inventing percentages, quota windows, or reset countdowns.
+pub fn parse_balance_response_value(
+    val: &Value,
+    account_id: Option<String>,
+    checked_at: i64,
+) -> Result<Quota> {
+    let obj = val
+        .as_object()
+        .context("DeepSeek 余额接口返回格式无效")?;
+    let is_available = obj
+        .get("is_available")
+        .and_then(|v| v.as_bool())
+        .context("DeepSeek 余额响应缺少 is_available")?;
+    let infos = obj
+        .get("balance_infos")
+        .and_then(|v| v.as_array())
+        .context("DeepSeek 余额响应缺少 balance_infos")?;
+
+    let mut balances = Vec::with_capacity(infos.len());
+    for entry in infos {
+        let eobj = entry
+            .as_object()
+            .context("DeepSeek balance_infos 条目格式无效")?;
+        let currency = eobj
+            .get("currency")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty())
+            .context("DeepSeek balance_infos 条目缺少 currency")?;
+        let total_balance = parse_amount_string(eobj.get("total_balance"), "total_balance")?;
+        let granted_balance = parse_amount_string(eobj.get("granted_balance"), "granted_balance")?;
+        let topped_up_balance =
+            parse_amount_string(eobj.get("topped_up_balance"), "topped_up_balance")?;
+        balances.push(BalanceInfo {
+            currency,
+            total_balance,
+            granted_balance,
+            topped_up_balance,
+        });
+    }
+
+    Ok(Quota {
+        provider: "deepseek".into(),
+        account_id,
+        account: "DeepSeek API".into(),
+        plan: None,
+        checked_at,
+        source: "DeepSeek API".into(),
+        source_kind: "live_query".into(),
+        ai_credits: None,
+        balance_available: Some(is_available),
+        balances,
+        windows: Vec::new(),
+    })
+}
+
+fn classify_balance_http_error(status: u16) -> String {
+    match status {
+        401 | 403 => "DeepSeek API Key 无效或已失效，请在设置中更换有效密钥".into(),
+        402 => "DeepSeek 账户余额不足或计费受限".into(),
+        429 => "DeepSeek 余额查询受到限流，请稍后重试".into(),
+        500..=599 => "DeepSeek 服务暂时不可用，请稍后重试".into(),
+        _ => format!("DeepSeek 余额查询失败（HTTP {status}），请稍后重试"),
+    }
+}
+
+fn classify_curl_transport_error(exit_code: Option<i32>, stderr: &str) -> String {
+    let lower = stderr.to_ascii_lowercase();
+    if exit_code == Some(28) || lower.contains("timed out") || lower.contains("timeout") {
+        return "DeepSeek 余额查询超时，请稍后重试".into();
+    }
+    if matches!(exit_code, Some(6 | 7 | 35 | 52 | 56 | 60))
+        || lower.contains("could not resolve")
+        || lower.contains("failed to connect")
+        || lower.contains("connection refused")
+        || lower.contains("ssl")
+        || lower.contains("tls")
+        || lower.contains("network")
+    {
+        return "无法连接 DeepSeek API，请检查网络或代理设置后重试".into();
+    }
+    "DeepSeek 余额网络请求失败，请稍后重试".into()
+}
+
+pub async fn query_balance_at(url: &str, api_key: &str, limit: Duration) -> Result<Quota> {
+    query_balance_with_curl_bin(Path::new("/usr/bin/curl"), url, api_key, limit).await
+}
+
+pub async fn query_balance_with_curl_bin(
+    curl_bin: &Path,
+    url: &str,
+    api_key: &str,
+    limit: Duration,
+) -> Result<Quota> {
+    let clean_key = validate_api_key(api_key)?;
+    let max_time = limit.as_secs().max(1).to_string();
+    let mut child = TokioCommand::new(curl_bin)
+        .args([
+            "--silent",
+            "--show-error",
+            "--location",
+            "--max-time",
+            &max_time,
+            "--config",
+            "-",
+            "--write-out",
+            "\n%{http_code}",
+            url,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("无法启动网络请求工具查询 DeepSeek 余额")?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let escaped_key = clean_key.replace('\\', "\\\\").replace('"', "\\\"");
+        let cfg = format!(
+            "header = \"Authorization: Bearer {escaped_key}\"\nheader = \"Accept: application/json\"\n"
+        );
+        stdin
+            .write_all(cfg.as_bytes())
+            .await
+            .context("传递 DeepSeek 鉴权请求头失败")?;
+        stdin.shutdown().await.ok();
+    }
+
+    let output = timeout(limit + Duration::from_secs(2), child.wait_with_output())
+        .await
+        .map_err(|_| anyhow!("DeepSeek 余额查询超时，请稍后重试"))?
+        .context("等待 DeepSeek 余额响应失败")?;
+
+    if !output.status.success() {
+        let stderr = sanitize_secret(&String::from_utf8_lossy(&output.stderr), &clean_key);
+        bail!("{}", classify_curl_transport_error(output.status.code(), &stderr));
+    }
+
+    let raw_out = String::from_utf8_lossy(&output.stdout);
+    let (body, status_str) = raw_out
+        .rsplit_once('\n')
+        .context("DeepSeek 余额响应格式异常")?;
+    let status_code: u16 = status_str
+        .trim()
+        .parse()
+        .context("无法解析 DeepSeek HTTP 状态码")?;
+
+    if status_code != 200 {
+        bail!("{}", classify_balance_http_error(status_code));
+    }
+
+    let parsed: Value = serde_json::from_str(body.trim())
+        .map_err(|_| anyhow!("DeepSeek 余额接口返回了无法解析的 JSON 数据"))?;
+    let account_id = key_fingerprint(&clean_key);
+    parse_balance_response_value(&parsed, account_id, chrono::Utc::now().timestamp())
+        .map_err(|e| anyhow!("{}", sanitize_secret(&e.to_string(), &clean_key)))
+}
+
+pub fn cached_balance_for_current_key(
+    store: &Store,
+    key_store: &dyn DeepSeekKeyStore,
+    env_override: Option<&str>,
+) -> Result<Option<Quota>> {
+    let Some((api_key, _)) = resolve_api_key(key_store, env_override)? else {
+        return Ok(None);
+    };
+    let account_id = key_fingerprint(&api_key);
+    let cached = store.cached_quota_for("deepseek", account_id.as_deref())?;
+    Ok(cached)
+}
+
+pub async fn refresh_balance_with_store(
+    store: &Store,
+    key_store: &dyn DeepSeekKeyStore,
+    env_override: Option<&str>,
+    balance_url: &str,
+    limit: Duration,
+) -> Result<QuotaRefreshResult> {
+    refresh_balance_with_curl_bin(
+        store,
+        key_store,
+        env_override,
+        Path::new("/usr/bin/curl"),
+        balance_url,
+        limit,
+    )
+    .await
+}
+
+pub async fn refresh_balance_with_curl_bin(
+    store: &Store,
+    key_store: &dyn DeepSeekKeyStore,
+    env_override: Option<&str>,
+    curl_bin: &Path,
+    balance_url: &str,
+    limit: Duration,
+) -> Result<QuotaRefreshResult> {
+    store.enabled_agent("deepseek")?;
+    let Some((api_key, _)) = resolve_api_key(key_store, env_override)? else {
+        return Ok(QuotaRefreshResult {
+            quota: None,
+            fresh: false,
+            message: Some("尚未配置 DeepSeek API Key，请在「平台与设置」中连接 DeepSeek API".into()),
+            error: None,
+            retry_after_secs: None,
+        });
+    };
+
+    let account_id = key_fingerprint(&api_key);
+    match query_balance_with_curl_bin(curl_bin, balance_url, &api_key, limit).await {
+        Ok(live_q) => {
+            let (effective, _updated, _note) = store.merge_quota_for("deepseek", &live_q)?;
+            Ok(QuotaRefreshResult {
+                quota: effective.or(Some(live_q)),
+                fresh: true,
+                message: None,
+                error: None,
+                retry_after_secs: None,
+            })
+        }
+        Err(err) => {
+            let err_msg = sanitize_secret(&err.to_string(), &api_key);
+            let retry_after_secs = if err_msg.contains("限流") {
+                Some(300)
+            } else {
+                Some(120)
+            };
+            let cached = store.cached_quota_for("deepseek", account_id.as_deref())?;
+            let note = if cached.is_some() {
+                format!("{err_msg}，已保留上次查询余额")
+            } else {
+                err_msg.clone()
+            };
+            Ok(QuotaRefreshResult {
+                quota: cached,
+                fresh: false,
+                message: Some(note),
+                error: Some(err_msg),
+                retry_after_secs,
+            })
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedDeepSeekRecord {
+    pub session: String,
+    pub response_id: String,
+    pub at: i64,
+    pub at_ns: i64,
+    pub tokens: i64,
+    pub input: Option<i64>,
+    pub cache_read: Option<i64>,
+    pub output: Option<i64>,
+    pub source_code: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeepSeekImportResult {
+    pub imported: usize,
+    pub duplicates: usize,
+    pub cross_client_overlaps: usize,
+    pub skipped_unverified: usize,
+    pub total_tokens_imported: i64,
+}
+
+fn parse_timestamp_pair(val: Option<&Value>) -> Option<(i64, i64)> {
+    let v = val?;
+    if let Some(raw) = v.as_str() {
+        let dt = chrono::DateTime::parse_from_rfc3339(raw.trim()).ok()?;
+        let at = dt.timestamp();
+        let at_ns = dt.timestamp_nanos_opt().unwrap_or(at.saturating_mul(1_000_000_000));
+        return Some((at, at_ns));
+    }
+    if let Some(num) = v.as_i64().filter(|&n| n > 0) {
+        if num >= 10_000_000_000 {
+            // Milliseconds Unix epoch
+            let at = num / 1000;
+            let rem_ms = num % 1000;
+            let at_ns = at
+                .saturating_mul(1_000_000_000)
+                .saturating_add(rem_ms.saturating_mul(1_000_000));
+            return Some((at, at_ns));
+        }
+        return Some((num, num.saturating_mul(1_000_000_000)));
+    }
+    if let Some(num_f) = v.as_f64().filter(|n| n.is_finite() && *n > 0.0) {
+        let at = num_f as i64;
+        return Some((at, at.saturating_mul(1_000_000_000)));
+    }
+    None
+}
+
+fn nonneg_i64(obj: &serde_json::Map<String, Value>, key: &str) -> Option<i64> {
+    obj.get(key).and_then(|v| v.as_i64()).filter(|&n| n >= 0)
+}
+
+/// Extracts official DeepSeek token usage without ever double-counting sub-fields
+/// (`prompt_cache_hit_tokens` is already included in `prompt_tokens`;
+/// `input_tokens_details.cached_tokens` is already included in `input_tokens`;
+/// `reasoning_tokens` is already included in `completion_tokens`/`output_tokens`).
+fn extract_usage_tokens(usage: &Value) -> Option<(i64, Option<i64>, Option<i64>, Option<i64>)> {
+    let u = usage.as_object()?;
+
+    let prompt_tokens = nonneg_i64(u, "prompt_tokens");
+    let completion_tokens = nonneg_i64(u, "completion_tokens");
+    let input_tokens = nonneg_i64(u, "input_tokens");
+    let output_tokens = nonneg_i64(u, "output_tokens");
+
+    let cache_hit = nonneg_i64(u, "prompt_cache_hit_tokens")
+        .or_else(|| {
+            u.get("prompt_tokens_details")
+                .and_then(|d| d.as_object())
+                .and_then(|d| nonneg_i64(d, "cached_tokens"))
+        })
+        .or_else(|| {
+            u.get("input_tokens_details")
+                .and_then(|d| d.as_object())
+                .and_then(|d| nonneg_i64(d, "cached_tokens"))
+        })
+        .or_else(|| nonneg_i64(u, "cached_input_tokens"))
+        .or_else(|| nonneg_i64(u, "cache_read_input_tokens"));
+    let cache_miss = nonneg_i64(u, "prompt_cache_miss_tokens");
+    let cache_create_anthropic = nonneg_i64(u, "cache_creation_input_tokens");
+    let cache_read_anthropic = nonneg_i64(u, "cache_read_input_tokens");
+
+    let effective_input = prompt_tokens
+        .or(input_tokens)
+        .or_else(|| match (cache_hit, cache_miss) {
+            (Some(h), Some(m)) => h.checked_add(m),
+            _ => None,
+        });
+    let effective_output = completion_tokens.or(output_tokens);
+
+    // Priority 1: Always trust official `total_tokens` when present.
+    if let Some(total) = nonneg_i64(u, "total_tokens") {
+        return Some((total, effective_input, cache_hit, effective_output));
+    }
+
+    // Priority 2: Protocol-specific summation without double-counting nested breakdowns.
+    // Chat Completions API: prompt_tokens (already includes cache hit+miss) + completion_tokens (already includes reasoning).
+    if let (Some(p), Some(c)) = (prompt_tokens, completion_tokens) {
+        return Some((p.checked_add(c)?, Some(p), cache_hit, Some(c)));
+    }
+
+    // Anthropic-compatible API (/anthropic/v1/messages): input_tokens excludes cache_read/cache_creation.
+    if cache_read_anthropic.is_some() || cache_create_anthropic.is_some() {
+        if let (Some(i), Some(o)) = (input_tokens, output_tokens) {
+            let total = i
+                .checked_add(o)?
+                .checked_add(cache_read_anthropic.unwrap_or(0))?
+                .checked_add(cache_create_anthropic.unwrap_or(0))?;
+            return Some((total, Some(i), cache_read_anthropic, Some(o)));
+        }
+    }
+
+    // Responses API (/responses): input_tokens (already includes cached_tokens) + output_tokens (already includes reasoning_tokens).
+    if let (Some(i), Some(o)) = (input_tokens, output_tokens) {
+        return Some((i.checked_add(o)?, Some(i), cache_hit, Some(o)));
+    }
+
+    // Fallback when only prompt_cache_hit_tokens + prompt_cache_miss_tokens + completion_tokens are reported.
+    if let (Some(h), Some(m), Some(c)) = (cache_hit, cache_miss, effective_output) {
+        let inp = h.checked_add(m)?;
+        return Some((inp.checked_add(c)?, Some(inp), Some(h), Some(c)));
+    }
+
+    None
+}
+
+fn parse_single_event(val: &Value, default_source: &str) -> Option<ParsedDeepSeekRecord> {
+    let obj = val.as_object()?;
+    let event_type = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+
+    // Support Codex `token_usage_record` / Claude `assistant` third-party exports when model is DeepSeek.
+    if event_type == "token_usage_record" {
+        let p = obj.get("payload")?.as_object()?;
+        if let Some(model) = p.get("model").and_then(|v| v.as_str()) {
+            if !model.to_ascii_lowercase().contains("deepseek") {
+                return None;
+            }
+        }
+        let response_id = p
+            .get("response_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?
+            .to_string();
+        let (at, at_ns) = parse_timestamp_pair(obj.get("timestamp"))?;
+        let usage = p.get("usage")?;
+        let (tokens, input, cache_read, output) = extract_usage_tokens(usage)?;
+        let session = p
+            .get("session_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(SOURCE_THIRD_PARTY_CLIENT)
+            .to_string();
+        return Some(ParsedDeepSeekRecord {
+            session,
+            response_id,
+            at,
+            at_ns,
+            tokens,
+            input,
+            cache_read,
+            output,
+            source_code: SOURCE_THIRD_PARTY_CLIENT,
+        });
+    }
+
+    if event_type == "assistant" {
+        let m = obj.get("message")?.as_object()?;
+        if let Some(model) = m.get("model").and_then(|v| v.as_str()) {
+            if !model.to_ascii_lowercase().contains("deepseek") {
+                return None;
+            }
+        }
+        let response_id = m
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?
+            .to_string();
+        let (at, at_ns) = parse_timestamp_pair(obj.get("timestamp"))?;
+        let usage = m.get("usage")?;
+        let (tokens, input, cache_read, output) = extract_usage_tokens(usage)?;
+        let session = obj
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(SOURCE_THIRD_PARTY_CLIENT)
+            .to_string();
+        return Some(ParsedDeepSeekRecord {
+            session,
+            response_id,
+            at,
+            at_ns,
+            tokens,
+            input,
+            cache_read,
+            output,
+            source_code: SOURCE_THIRD_PARTY_CLIENT,
+        });
+    }
+
+    // Standard DeepSeek Chat Completions, Responses API (including response.completed stream event),
+    // or normalized DeepSeek usage record JSON.
+    let inner_resp = obj.get("response").and_then(|v| v.as_object());
+    let usage = obj
+        .get("usage")
+        .filter(|v| v.is_object())
+        .or_else(|| inner_resp.and_then(|r| r.get("usage")).filter(|v| v.is_object()))?;
+
+    let response_id = obj
+        .get("response_id")
+        .or_else(|| obj.get("id"))
+        .or_else(|| inner_resp.and_then(|r| r.get("id")))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+
+    let (at, at_ns) = parse_timestamp_pair(
+        obj.get("timestamp")
+            .or_else(|| obj.get("created_at"))
+            .or_else(|| obj.get("created"))
+            .or_else(|| inner_resp.and_then(|r| r.get("created_at")))
+            .or_else(|| inner_resp.and_then(|r| r.get("created"))),
+    )?;
+
+    let (tokens, input, cache_read, output) = extract_usage_tokens(usage)?;
+
+    let raw_source = obj
+        .get("source")
+        .or_else(|| obj.get("source_type"))
+        .or_else(|| obj.get("origin"))
+        .or_else(|| obj.get("client"))
+        .and_then(|v| v.as_str());
+    let source_code = normalize_source_code(raw_source, default_source);
+
+    let session = obj
+        .get("session_id")
+        .or_else(|| obj.get("conversation_id"))
+        .or_else(|| inner_resp.and_then(|r| r.get("conversation_id")))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(source_code)
+        .to_string();
+
+    Some(ParsedDeepSeekRecord {
+        session,
+        response_id,
+        at,
+        at_ns,
+        tokens,
+        input,
+        cache_read,
+        output,
+        source_code,
+    })
+}
+
+fn collect_raw_values(content: &str) -> Result<Vec<Value>> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        bail!("导入内容为空");
+    }
+
+    // Try whole-document JSON first (single object, array, or wrapper with records/data/items).
+    if let Ok(root) = serde_json::from_str::<Value>(trimmed) {
+        if let Some(arr) = root.as_array() {
+            return Ok(arr.clone());
+        }
+        if let Some(obj) = root.as_object() {
+            for key in ["records", "data", "items"] {
+                if let Some(arr) = obj.get(key).and_then(|v| v.as_array()) {
+                    return Ok(arr.clone());
+                }
+            }
+            return Ok(vec![root]);
+        }
+    }
+
+    // Fall back to JSONL / SSE (`data: {...}`) line-by-line parsing.
+    let mut out = Vec::new();
+    for line in trimmed.lines() {
+        let mut s = line.trim();
+        if s.is_empty() || s.starts_with("event:") || s.starts_with(':') {
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("data:") {
+            s = rest.trim();
+            if s.is_empty() || s == "[DONE]" {
+                continue;
+            }
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(s) {
+            out.push(val);
+        }
+    }
+    ensure!(
+        !out.is_empty(),
+        "未识别到有效的 JSON 或 JSONL 记录，请确认导入文件格式"
+    );
+    Ok(out)
+}
+
+/// Parses verified DeepSeek usage records, collapsing streaming chunks with identical `response_id`
+/// down to the single final usage record.
+pub fn parse_usage_records(
+    content: &str,
+    default_source: &str,
+) -> Result<(Vec<ParsedDeepSeekRecord>, usize)> {
+    let raw_values = collect_raw_values(content)?;
+    let mut by_response: HashMap<String, ParsedDeepSeekRecord> = HashMap::new();
+    let mut order: Vec<String> = Vec::new();
+    let mut skipped_unverified = 0usize;
+
+    for val in &raw_values {
+        match parse_single_event(val, default_source) {
+            Some(rec) => {
+                if !by_response.contains_key(&rec.response_id) {
+                    order.push(rec.response_id.clone());
+                }
+                // Streaming chunks with the same response_id: keep final usage (later chunk / higher total).
+                by_response
+                    .entry(rec.response_id.clone())
+                    .and_modify(|existing| {
+                        if rec.tokens >= existing.tokens {
+                            *existing = rec.clone();
+                        }
+                    })
+                    .or_insert(rec);
+            }
+            None => {
+                skipped_unverified += 1;
+            }
+        }
+    }
+
+    let records = order
+        .into_iter()
+        .filter_map(|id| by_response.remove(&id))
+        .collect();
+    Ok((records, skipped_unverified))
+}
+
+pub fn import_usage_records(
+    store: &Store,
+    content: &str,
+    default_source: &str,
+) -> Result<DeepSeekImportResult> {
+    let (records, skipped_unverified) = parse_usage_records(content, default_source)?;
+    let mut db = store.connect()?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+    let mut imported = 0usize;
+    let mut duplicates = 0usize;
+    let mut cross_client_overlaps = 0usize;
+    let mut total_tokens_imported = 0i64;
+
+    for rec in records {
+        let already_deepseek: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM usage WHERE provider='deepseek' AND response=?1)",
+            [&rec.response_id],
+            |r| r.get(0),
+        )?;
+        if already_deepseek {
+            duplicates += 1;
+            continue;
+        }
+
+        let exists_other_client: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM usage WHERE provider IN ('codex', 'claude') AND response=?1)",
+            [&rec.response_id],
+            |r| r.get(0),
+        )?;
+        if exists_other_client {
+            cross_client_overlaps += 1;
+        }
+
+        tx.execute(
+            "INSERT INTO usage(
+                provider, session, response, at, tokens, at_ns, complete,
+                input_tokens, cache_read_tokens, output_tokens, legacy,
+                input_at_ns, cache_read_at_ns, output_at_ns, source_label
+             ) VALUES('deepseek', ?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8, 0, ?5, ?5, ?5, ?9)",
+            params![
+                rec.session,
+                rec.response_id,
+                rec.at,
+                rec.tokens,
+                rec.at_ns,
+                rec.input,
+                rec.cache_read,
+                rec.output,
+                rec.source_code
+            ],
+        )?;
+        imported += 1;
+        total_tokens_imported = total_tokens_imported.saturating_add(rec.tokens);
+    }
+
+    tx.commit()?;
+    Ok(DeepSeekImportResult {
+        imported,
+        duplicates,
+        cross_client_overlaps,
+        skipped_unverified,
+        total_tokens_imported,
+    })
+}
+
+pub fn usage_source_summaries(store: &Store) -> Result<Vec<DeepSeekSourceSummary>> {
+    let db = store.connect()?;
+    let mut stmt = db.prepare(
+        "SELECT COALESCE(NULLIF(TRIM(source_label), ''), 'open_platform_api') AS src,
+                COUNT(*),
+                COALESCE(SUM(tokens), 0)
+         FROM usage
+         WHERE provider='deepseek' AND complete=1 AND legacy=0
+         GROUP BY src
+         ORDER BY src",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+    })?;
+    let mut grouped: BTreeMap<&'static str, (i64, i64)> = BTreeMap::new();
+    for row in rows {
+        let (raw_src, cnt, toks) = row?;
+        let norm = normalize_source_code(Some(&raw_src), SOURCE_OPEN_PLATFORM_API);
+        let entry = grouped.entry(norm).or_insert((0, 0));
+        entry.0 += cnt;
+        entry.1 = entry.1.saturating_add(toks);
+    }
+    Ok(grouped
+        .into_iter()
+        .map(|(code, (records, tokens))| DeepSeekSourceSummary {
+            source: code.to_string(),
+            label: source_display_name(code).to_string(),
+            records,
+            tokens,
+        })
+        .collect())
+}

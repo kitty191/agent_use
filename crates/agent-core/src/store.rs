@@ -13,7 +13,7 @@ pub struct Settings {
     pub enabled: Vec<String>,
     pub confirmed: bool,
 }
-const CURRENT_SCHEMA_VERSION: i32 = 6;
+const CURRENT_SCHEMA_VERSION: i32 = 7;
 pub const ANTIGRAVITY_REPAIR_VERSION: i32 = 5;
 const ANTIGRAVITY_REPAIR_KEY: &str = "antigravity_repair_version";
 
@@ -51,6 +51,7 @@ impl Store {
                 input_at_ns INTEGER,
                 cache_read_at_ns INTEGER,
                 output_at_ns INTEGER,
+                source_label TEXT,
                 PRIMARY KEY(provider,session,response)
             );
             CREATE INDEX IF NOT EXISTS usage_date ON usage(provider,at);
@@ -132,9 +133,16 @@ impl Store {
             }
         }
         for agent in &mut state.agents {
+            let fallback_status = if agent.id == "deepseek" {
+                "data"
+            } else {
+                "history"
+            };
             if agent.status == "missing" && db_providers.contains(&agent.id) {
-                agent.status = "history".into();
-            } else if agent.status == "history" && !db_providers.contains(&agent.id) {
+                agent.status = fallback_status.into();
+            } else if (agent.status == "history" || (agent.id == "deepseek" && agent.status == "data"))
+                && !db_providers.contains(&agent.id)
+            {
                 agent.status = "missing".into();
             }
         }
@@ -287,6 +295,68 @@ impl Store {
             }
         }
         Ok(out)
+    }
+    pub fn clear_quota_for(&self, provider: &str) -> Result<()> {
+        let mut db = self.connect()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM quota_snapshots WHERE provider=?1",
+            [provider],
+        )?;
+        let active_key = quota_active_account_meta_key(provider);
+        let active_at_key = quota_active_account_at_meta_key(provider);
+        tx.execute("DELETE FROM meta WHERE key=?1 OR key=?2", [&active_key, &active_at_key])?;
+        if provider == "codex" {
+            tx.execute("DELETE FROM last_quota", [])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn sync_provider_availability(
+        &self,
+        provider: &str,
+        available: bool,
+    ) -> Result<Option<Settings>> {
+        let mut db = self.connect()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let raw: Option<String> = tx
+            .query_row("SELECT data FROM settings WHERE id=1", [], |r| r.get(0))
+            .optional()?;
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        let mut state: Settings = serde_json::from_str(&raw)?;
+        let has_usage: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM usage WHERE provider=?1)",
+            [provider],
+            |r| r.get(0),
+        )?;
+        let mut changed = false;
+        if let Some(agent) = state.agents.iter_mut().find(|a| a.id == provider) {
+            let next_status = if available {
+                "installed"
+            } else if has_usage {
+                if provider == "deepseek" {
+                    "data"
+                } else {
+                    "history"
+                }
+            } else {
+                "missing"
+            };
+            if agent.status != next_status {
+                agent.status = next_status.into();
+                changed = true;
+            }
+        }
+        if changed {
+            tx.execute(
+                "UPDATE settings SET data=?1 WHERE id=1",
+                [serde_json::to_string(&state)?],
+            )?;
+            tx.commit()?;
+        }
+        Ok(Some(state))
     }
     pub fn save_quota(&self, snapshot: &crate::quota::Quota) -> Result<()> {
         let provider = if snapshot.provider.trim().is_empty() {
@@ -528,7 +598,10 @@ impl Store {
 }
 
 fn quota_has_effective_data(q: &crate::quota::Quota) -> bool {
-    !q.windows.is_empty() || q.ai_credits.is_some()
+    !q.windows.is_empty()
+        || q.ai_credits.is_some()
+        || !q.balances.is_empty()
+        || q.balance_available.is_some()
 }
 
 fn quota_has_explicit_identity(q: &crate::quota::Quota) -> bool {
@@ -758,6 +831,10 @@ fn migrate_usage_schema(db: &mut Connection) -> Result<()> {
         (
             "output_at_ns",
             "ALTER TABLE usage ADD COLUMN output_at_ns INTEGER",
+        ),
+        (
+            "source_label",
+            "ALTER TABLE usage ADD COLUMN source_label TEXT",
         ),
     ] {
         if !existing.contains(col) {
