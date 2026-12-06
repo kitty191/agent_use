@@ -4618,10 +4618,204 @@ exit 2
 
 #[cfg(unix)]
 #[tokio::test]
+async fn antigravity_cli_usage_fixed_official_fixture_matches_pools_and_exact_reset_times()
+-> anyhow::Result<()> {
+    use std::collections::HashMap;
+    use std::os::unix::fs::PermissionsExt;
+
+    let gemini_5h = serde_json::json!({
+        "id": "gemini-5h",
+        "name": "Five Hour Limit Remaining",
+        "window": "5h",
+        "remaining_fraction": 0.716,
+        "reset_time": "2026-12-05T16:17:34Z"
+    });
+    let gemini_weekly = serde_json::json!({
+        "id": "gemini-weekly",
+        "name": "Weekly Limit Remaining",
+        "window": "weekly",
+        "remaining_fraction": 0.8905,
+        "reset_time": "2026-12-09T14:06:22Z"
+    });
+    let third_party_5h = serde_json::json!({
+        "id": "3p-5h",
+        "name": "Five Hour Limit Remaining",
+        "window": "5h",
+        "remaining_fraction": 1,
+        "reset_time": "1970-01-01T00:00:00Z"
+    });
+    let third_party_weekly = serde_json::json!({
+        "id": "3p-weekly",
+        "name": "Weekly Limit Remaining",
+        "window": "weekly",
+        "remaining_fraction": 0.425,
+        "reset_time": "2026-12-11T08:30:45Z"
+    });
+
+    // Hardcoded expected values derived directly from the fixture (never via code under test).
+    // Concrete RFC3339 timestamps must match to the exact second; Unix epoch placeholder must map to None.
+    let expected_pools: &[(&str, f64, Option<i64>, Option<u64>)] = &[
+        ("gemini-5h", 71.6, Some(1_796_487_454), Some(300)),
+        ("gemini-weekly", 89.05, Some(1_796_825_182), Some(10080)),
+        ("3p-5h", 100.0, None, Some(300)),
+        ("3p-weekly", 42.5, Some(1_796_977_845), Some(10080)),
+    ];
+
+    // Verify both standard and deliberately shuffled group/bucket orders produce identical pool-ID results.
+    let fixtures = [
+        serde_json::json!({
+            "conversation_id": "",
+            "status": "SUCCESS",
+            "response": "ok",
+            "duration_seconds": 0,
+            "num_turns": 0,
+            "usage": {"input_tokens": 123456, "output_tokens": 7890, "total_tokens": 131346},
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {"name": "Gemini Models", "buckets": [&gemini_weekly, &gemini_5h]},
+                        {"name": "Claude and GPT models", "buckets": [&third_party_weekly, &third_party_5h]}
+                    ]
+                }
+            }
+        }),
+        serde_json::json!({
+            "conversation_id": "",
+            "status": "SUCCESS",
+            "response": "ok",
+            "duration_seconds": 0,
+            "num_turns": 0,
+            "usage": {"input_tokens": 123456, "output_tokens": 7890, "total_tokens": 131346},
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {"name": "Claude and GPT models", "buckets": [&third_party_5h, &third_party_weekly]},
+                        {"name": "Gemini Models", "buckets": [&gemini_5h, &gemini_weekly]}
+                    ]
+                }
+            }
+        }),
+    ];
+
+    for (idx, fixture) in fixtures.iter().enumerate() {
+        let dir = tempdir()?;
+        let data_dir = dir.path().join("data");
+        let home_dir = dir.path().join("home");
+        fs::create_dir_all(&data_dir)?;
+        fs::create_dir_all(&home_dir)?;
+
+        let fixture_path = dir.path().join("fixture.json");
+        fs::write(&fixture_path, fixture.to_string())?;
+
+        let quoted_fixture = fixture_path.to_string_lossy().replace('\'', "'\\''");
+        let mock_agy = dir.path().join("agy");
+        fs::write(
+            &mock_agy,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"usage\" ] && [ \"$2\" = \"--json\" ]; then\n  cat '{quoted_fixture}'\n  exit 0\nfi\nexit 2\n"
+            ),
+        )?;
+        fs::set_permissions(&mock_agy, fs::Permissions::from_mode(0o755))?;
+
+        let store = Store::open(&data_dir.join("monitor.sqlite"))?;
+        store.settings(false, || {
+            vec![agent_core::discovery::Agent {
+                id: "antigravity".into(),
+                name: "Antigravity".into(),
+                status: "installed".into(),
+                binary: Some(mock_agy.clone()),
+            }]
+        })?;
+        store.select(vec!["antigravity".into()])?;
+
+        let res = quota::refresh_antigravity_quota(
+            &store,
+            Some(&mock_agy),
+            None,
+            &data_dir,
+            &home_dir,
+            std::time::Duration::from_secs(15),
+        )
+        .await?;
+
+        assert!(
+            res.fresh,
+            "fixture #{idx}: expected fresh=true, error={:?}",
+            res.error
+        );
+        assert!(res.error.is_none(), "fixture #{idx}: unexpected error {:?}", res.error);
+
+        let q = res.quota.expect("must return parsed official CLI quota");
+        assert_eq!(q.source, "官方 CLI");
+        assert_eq!(q.source_kind, "live_query");
+        assert_eq!(q.windows.len(), expected_pools.len());
+
+        let by_pool: HashMap<&str, &quota::Window> =
+            q.windows.iter().map(|w| (w.pool.as_str(), w)).collect();
+        assert_eq!(
+            by_pool.len(),
+            expected_pools.len(),
+            "fixture #{idx}: duplicate pool IDs detected"
+        );
+
+        for &(pool_id, expected_pct, expected_reset, expected_mins) in expected_pools {
+            let w = by_pool
+                .get(pool_id)
+                .unwrap_or_else(|| panic!("fixture #{idx}: missing pool {pool_id}"));
+            let actual_pct = w
+                .remaining_percent
+                .unwrap_or_else(|| panic!("fixture #{idx}: pool {pool_id} missing remaining_percent"));
+            assert!(
+                (actual_pct - expected_pct).abs() < 1e-9,
+                "fixture #{idx}: pool {pool_id} remaining_percent mismatch: actual={actual_pct}, expected={expected_pct}"
+            );
+            assert_eq!(
+                w.reset, expected_reset,
+                "fixture #{idx}: pool {pool_id} reset timestamp must match to the exact second"
+            );
+            assert_eq!(w.minutes, expected_mins);
+            assert!(!w.disabled);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 #[ignore]
-async fn live_real_agy_cli_matches_direct_agy_usage_json() -> anyhow::Result<()> {
-    let agy = std::path::PathBuf::from("/Users/zhengweisong/.local/bin/agy");
-    anyhow::ensure!(agy.is_file(), "real agy CLI not found at {}", agy.display());
+async fn live_real_agy_cli_connectivity() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let is_exec = |p: &std::path::Path| -> bool {
+        p.metadata()
+            .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+            .unwrap_or(false)
+    };
+
+    let agy = if let Some(raw) = std::env::var_os("AGENT_USE_AGY_BIN")
+        .or_else(|| std::env::var_os("AGY_BIN"))
+        .filter(|v| !v.is_empty())
+    {
+        let p = std::path::PathBuf::from(raw);
+        anyhow::ensure!(
+            is_exec(&p),
+            "configured agy CLI binary is not executable: {}",
+            p.display()
+        );
+        p
+    } else {
+        let path_var = std::env::var_os("PATH").unwrap_or_default();
+        std::env::split_paths(&path_var)
+            .map(|dir| dir.join("agy"))
+            .find(|candidate| is_exec(candidate))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "real agy CLI not found in PATH (set AGENT_USE_AGY_BIN or AGY_BIN to specify it)"
+                )
+            })?
+    };
 
     let dir = tempdir()?;
     let data_dir = dir.path().join("data");
@@ -4640,14 +4834,7 @@ async fn live_real_agy_cli_matches_direct_agy_usage_json() -> anyhow::Result<()>
     })?;
     store.select(vec!["antigravity".into()])?;
 
-    // Run direct `agy usage --json` and `refresh_antigravity_quota` back-to-back in the same minute.
-    let raw_out = std::process::Command::new(&agy)
-        .args(["usage", "--json"])
-        .output()?;
-    anyhow::ensure!(raw_out.status.success(), "direct agy usage --json failed");
-    let raw_json: serde_json::Value = serde_json::from_slice(&raw_out.stdout)?;
-    let direct_q = quota::parse_antigravity_cli_usage_value(&raw_json, chrono::Utc::now().timestamp())?;
-
+    // Perform exactly ONE live query through the application refresh entry point.
     let app_res = quota::refresh_antigravity_quota(
         &store,
         Some(&agy),
@@ -4657,23 +4844,54 @@ async fn live_real_agy_cli_matches_direct_agy_usage_json() -> anyhow::Result<()>
         std::time::Duration::from_secs(25),
     )
     .await?;
-    assert!(app_res.fresh, "real CLI refresh fell back: {:?}", app_res.error);
-    assert!(app_res.error.is_none());
+    assert!(
+        app_res.error.is_none(),
+        "real agy CLI query returned error: {:?} (message={:?})",
+        app_res.error,
+        app_res.message
+    );
+    assert!(
+        app_res.fresh,
+        "expected fresh=true from real agy CLI refresh (message={:?})",
+        app_res.message
+    );
     let app_q = app_res.quota.expect("app live quota");
     assert_eq!(app_q.source, "官方 CLI");
     assert_eq!(app_q.source_kind, "live_query");
-    assert_eq!(direct_q.windows.len(), app_q.windows.len());
-    for (dw, aw) in direct_q.windows.iter().zip(app_q.windows.iter()) {
-        assert_eq!(dw.pool, aw.pool);
-        assert_eq!(dw.reset, aw.reset);
-        let diff = (dw.remaining_percent.unwrap() - aw.remaining_percent.unwrap()).abs();
-        assert!(diff < 2.0, "pool {} diverged: direct={:?} app={:?}", dw.pool, dw.remaining_percent, aw.remaining_percent);
+    assert!(
+        !app_q.windows.is_empty(),
+        "real agy CLI must return at least one valid quota pool"
+    );
+    for w in &app_q.windows {
+        assert!(!w.pool.trim().is_empty(), "quota pool ID must not be empty");
+        if let Some(pct) = w.remaining_percent {
+            assert!(
+                (0.0..=100.0).contains(&pct),
+                "pool {} remaining_percent out of range: {pct}",
+                w.pool
+            );
+        }
+        if let Some(ts) = w.reset {
+            assert!(
+                ts > 0,
+                "pool {} reset placeholder 0 should have been normalized to None",
+                w.pool
+            );
+        }
+        assert!(
+            w.remaining_percent.is_some()
+                || w.remaining_amount.is_some()
+                || w.reset.is_some()
+                || w.disabled,
+            "pool {} must contain at least one valid quota field",
+            w.pool
+        );
         println!(
-            "LIVE_MATCH pool={} direct_pct={:.2}% app_pct={:.2}% reset={:?}",
-            dw.pool,
-            dw.remaining_percent.unwrap(),
-            aw.remaining_percent.unwrap(),
-            aw.reset
+            "LIVE_OK agy={} pool={} remaining_pct={:?} reset={:?}",
+            agy.display(),
+            w.pool,
+            w.remaining_percent,
+            w.reset
         );
     }
     Ok(())
