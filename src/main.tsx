@@ -1258,8 +1258,10 @@ function App() {
     enabledSetRef.current = nextEnabled;
 
     const disabledAgents = next.agents.filter((a) => !nextEnabled.has(a.id));
+    let enabledChanged = prevEnabled.size !== nextEnabled.size;
     for (const a of next.agents) {
       if (prevEnabled.has(a.id) !== nextEnabled.has(a.id)) {
+        enabledChanged = true;
         providerEpochRef.current[a.id] =
           (providerEpochRef.current[a.id] ?? 0) + 1;
         if (!nextEnabled.has(a.id)) {
@@ -1268,6 +1270,17 @@ function App() {
           autoFailCountRef.current[a.id] = 0;
         }
       }
+    }
+
+    if (enabledChanged) {
+      statsReqSeqRef.current.overview =
+        (statsReqSeqRef.current.overview ?? 0) + 1;
+      setStatsByKey((prev) => {
+        if (!("overview" in prev)) return prev;
+        const copy = { ...prev };
+        delete copy.overview;
+        return copy;
+      });
     }
 
     if (disabledAgents.length > 0) {

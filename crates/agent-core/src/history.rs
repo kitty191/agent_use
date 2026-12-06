@@ -822,18 +822,35 @@ pub fn dashboard_stats_with_tz<Tz: TimeZone>(
             process(at, tokens, complete, legacy);
         }
     } else {
-        let mut stmt = tx.prepare("SELECT at, tokens, complete, legacy FROM usage")?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, i64>(3)?,
-            ))
-        })?;
-        for row in rows {
-            let (at, tokens, complete, legacy) = row?;
-            process(at, tokens, complete, legacy);
+        // Overview only aggregates currently enabled platforms; disabled platforms remain
+        // queryable via the dedicated History view (`query_with_tz_and_drill`).
+        let enabled_set: HashSet<String> = tx
+            .query_row("SELECT data FROM settings WHERE id=1", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?
+            .and_then(|raw| serde_json::from_str::<Settings>(&raw).ok())
+            .map(|s| s.enabled.into_iter().collect())
+            .unwrap_or_default();
+        if !enabled_set.is_empty() {
+            let mut stmt = tx.prepare(
+                "SELECT provider, at, tokens, complete, legacy FROM usage",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                ))
+            })?;
+            for row in rows {
+                let (prov, at, tokens, complete, legacy) = row?;
+                if enabled_set.contains(&prov) {
+                    process(at, tokens, complete, legacy);
+                }
+            }
         }
     }
 
@@ -971,6 +988,31 @@ mod tests {
         let tz = FixedOffset::east_opt(8 * 3600).unwrap();
         let dir = tempdir()?;
         let store = Store::open(&dir.path().join("monitor.sqlite"))?;
+        store.settings(false, || {
+            vec![
+                Agent {
+                    id: "codex".into(),
+                    name: "OpenAI Codex".into(),
+                    status: "installed".into(),
+                    binary: None,
+                },
+                Agent {
+                    id: "antigravity".into(),
+                    name: "Antigravity".into(),
+                    status: "installed".into(),
+                    binary: None,
+                },
+                Agent {
+                    id: "claude".into(),
+                    name: "Claude Code".into(),
+                    status: "data".into(),
+                    binary: None,
+                },
+            ]
+        })?;
+        // Only enable codex and antigravity; keep claude disabled.
+        store.select(vec!["codex".into(), "antigravity".into()])?;
+
         let today = NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
 
         let ts_today =
@@ -1001,21 +1043,62 @@ mod tests {
              VALUES('antigravity','s2','r1',?1,800,?2,1,0)",
             params![ts_today, ts_today * 1_000_000_000],
         )?;
+        // Disabled platform (claude) has historical records on today, 10d ago, and before heatmap.
+        conn.execute(
+            "INSERT INTO usage(provider,session,response,at,tokens,at_ns,complete,legacy)
+             VALUES('claude','s3','c1',?1,999,?2,1,0)",
+            params![ts_today, ts_today * 1_000_000_000],
+        )?;
+        conn.execute(
+            "INSERT INTO usage(provider,session,response,at,tokens,at_ns,complete,legacy)
+             VALUES('claude','s3','c2',?1,4000,?2,1,0)",
+            params![ts_old, ts_old * 1_000_000_000],
+        )?;
 
         let codex = dashboard_stats_with_tz(&store, Some("codex"), today, &tz)?;
         assert_eq!(codex.tokens_1d, Some(1200));
         assert_eq!(codex.tokens_30d, Some(4600));
         assert_eq!(codex.tokens_total, Some(9600));
+        assert_eq!(codex.steps_total, 3);
         assert_eq!(codex.heatmap_prior_tokens, 5000);
         assert_eq!(codex.daily_30d.len(), 30);
         assert_eq!(codex.heatmap.len(), 32 * 7);
         assert_eq!(codex.daily_30d.last().unwrap().date, "2026-12-05");
         assert_eq!(codex.daily_30d.last().unwrap().tokens, 1200);
 
-        let all = dashboard_stats_with_tz(&store, None, today, &tz)?;
-        assert_eq!(all.tokens_1d, Some(2000));
-        assert_eq!(all.tokens_30d, Some(5400));
-        assert_eq!(all.tokens_total, Some(10400));
+        // Overview MUST only include enabled platforms (codex + antigravity), excluding disabled claude!
+        let overview = dashboard_stats_with_tz(&store, None, today, &tz)?;
+        assert_eq!(overview.tokens_1d, Some(2000));
+        assert_eq!(overview.steps_1d, 2);
+        assert_eq!(overview.tokens_30d, Some(5400));
+        assert_eq!(overview.steps_30d, 3);
+        assert_eq!(overview.tokens_total, Some(10400));
+        assert_eq!(overview.steps_total, 4);
+        assert_eq!(overview.heatmap_prior_tokens, 5000);
+        assert_eq!(overview.daily_30d.last().unwrap().tokens, 2000);
+
+        // Dedicated History view MUST still include disabled claude!
+        let hist = query_with_tz(&store, Granularity::Day, 0, None, None, None, today, &tz)?;
+        assert_eq!(hist.summary.verified_tokens, Some(2999));
+
+        // Re-enabling claude makes overview include claude again.
+        store.select(vec!["codex".into(), "antigravity".into(), "claude".into()])?;
+        let overview_with_claude = dashboard_stats_with_tz(&store, None, today, &tz)?;
+        assert_eq!(overview_with_claude.tokens_1d, Some(2999));
+        assert_eq!(overview_with_claude.steps_1d, 3);
+        assert_eq!(overview_with_claude.tokens_total, Some(15399));
+        assert_eq!(overview_with_claude.steps_total, 6);
+        assert_eq!(overview_with_claude.heatmap_prior_tokens, 9000);
+
+        // Disabling all platforms leaves overview empty (0 steps / None tokens).
+        store.select(vec![])?;
+        let overview_none = dashboard_stats_with_tz(&store, None, today, &tz)?;
+        assert_eq!(overview_none.tokens_1d, None);
+        assert_eq!(overview_none.steps_1d, 0);
+        assert_eq!(overview_none.tokens_30d, None);
+        assert_eq!(overview_none.tokens_total, None);
+        assert_eq!(overview_none.steps_total, 0);
+        assert_eq!(overview_none.heatmap_prior_tokens, 0);
         Ok(())
     }
 }
