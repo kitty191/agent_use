@@ -68,7 +68,9 @@ impl Store {
         Ok(store)
     }
     pub fn connect(&self) -> Result<Connection> {
-        Ok(Connection::open(&self.path)?)
+        let conn = Connection::open(&self.path)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        Ok(conn)
     }
     pub fn antigravity_repair_version(&self) -> Result<i32> {
         let ver: Option<String> = self
@@ -296,7 +298,15 @@ impl Store {
         }
         Ok(out)
     }
+    pub fn quota_generation(&self, provider: &str) -> Result<i64> {
+        let db = self.connect()?;
+        quota_generation_conn(&db, provider)
+    }
     pub fn clear_quota_for(&self, provider: &str) -> Result<()> {
+        let _ = self.clear_quota_and_bump_generation(provider)?;
+        Ok(())
+    }
+    pub fn clear_quota_and_bump_generation(&self, provider: &str) -> Result<i64> {
         let mut db = self.connect()?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute(
@@ -305,12 +315,21 @@ impl Store {
         )?;
         let active_key = quota_active_account_meta_key(provider);
         let active_at_key = quota_active_account_at_meta_key(provider);
-        tx.execute("DELETE FROM meta WHERE key=?1 OR key=?2", [&active_key, &active_at_key])?;
+        tx.execute(
+            "DELETE FROM meta WHERE key=?1 OR key=?2",
+            [&active_key, &active_at_key],
+        )?;
         if provider == "codex" {
             tx.execute("DELETE FROM last_quota", [])?;
         }
+        let next_gen = quota_generation_conn(&tx, provider)?.saturating_add(1);
+        let gen_key = quota_generation_meta_key(provider);
+        tx.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
+            rusqlite::params![gen_key, next_gen.to_string()],
+        )?;
         tx.commit()?;
-        Ok(())
+        Ok(next_gen)
     }
     pub fn sync_provider_availability(
         &self,
@@ -383,7 +402,19 @@ impl Store {
         provider: &str,
         snapshot: &crate::quota::Quota,
     ) -> Result<(Option<crate::quota::Quota>, bool, Option<String>)> {
-        self.merge_quota(provider, snapshot, None)
+        let (q, updated, note, _stale) = self.merge_quota(provider, snapshot, None, None)?;
+        Ok((q, updated, note))
+    }
+
+    /// Atomically merges `snapshot` ONLY if the provider's credential generation still equals
+    /// `expected_generation`. Returns `(effective_snapshot, updated, note, stale)`.
+    pub fn merge_quota_for_generation(
+        &self,
+        provider: &str,
+        expected_generation: i64,
+        snapshot: &crate::quota::Quota,
+    ) -> Result<(Option<crate::quota::Quota>, bool, Option<String>, bool)> {
+        self.merge_quota(provider, snapshot, None, Some(expected_generation))
     }
 
     pub(crate) fn merge_statusline(
@@ -391,7 +422,9 @@ impl Store {
         snapshot: &crate::quota::Quota,
         payload_without_timestamp: Option<&serde_json::Value>,
     ) -> Result<(Option<crate::quota::Quota>, bool, Option<String>)> {
-        self.merge_quota("antigravity", snapshot, payload_without_timestamp)
+        let (q, updated, note, _stale) =
+            self.merge_quota("antigravity", snapshot, payload_without_timestamp, None)?;
+        Ok((q, updated, note))
     }
 
     fn merge_quota(
@@ -399,7 +432,8 @@ impl Store {
         provider: &str,
         snapshot: &crate::quota::Quota,
         payload_without_timestamp: Option<&serde_json::Value>,
-    ) -> Result<(Option<crate::quota::Quota>, bool, Option<String>)> {
+        expected_generation: Option<i64>,
+    ) -> Result<(Option<crate::quota::Quota>, bool, Option<String>, bool)> {
         self.enabled_agent(provider)?;
         let mut stored = snapshot.clone();
         stored.provider = provider.to_string();
@@ -417,6 +451,12 @@ impl Store {
         let explicit_identity = quota_has_explicit_identity(&stored);
         let mut db = self.connect()?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Some(expected_gen) = expected_generation {
+            let current_gen = quota_generation_conn(&tx, provider)?;
+            if current_gen != expected_gen {
+                return Ok((None, false, None, true));
+            }
+        }
         let active_key = active_quota_account_key_conn(&tx, provider)?;
         let effective_active_key = match active_key.clone() {
             Some(k) => Some(k),
@@ -430,12 +470,17 @@ impl Store {
                     || (explicit_identity && payload_without_timestamp.is_some())
                 {
                     let cached = latest_effective_quota_conn(&tx, provider, Some(other))?;
-                    return Ok((cached, false, Some("本地快照无法确认账号切换，已保留当前账号额度".into())));
+                    return Ok((
+                        cached,
+                        false,
+                        Some("本地快照无法确认账号切换，已保留当前账号额度".into()),
+                        false,
+                    ));
                 }
             }
             if explicit_identity && payload_without_timestamp.is_some() && !quota_has_effective_data(&stored) {
                 let cached = latest_effective_quota_conn(&tx, provider, effective_active_key.as_deref())?;
-                return Ok((cached, false, Some("本地快照暂无有效额度".into())));
+                return Ok((cached, false, Some("本地快照暂无有效额度".into()), false));
             }
         }
 
@@ -463,6 +508,7 @@ impl Store {
                         active_cached,
                         false,
                         Some("检测到更早时间的其他账号旧快照，已保留当前活跃账号快照".into()),
+                        false,
                     ));
                 }
             }
@@ -480,10 +526,11 @@ impl Store {
                         Some(prev),
                         false,
                         Some("新载荷未包含有效额度数据，已保留该账号上次有效快照".into()),
+                        false,
                     ));
                 }
                 tx.commit()?;
-                return Ok((None, false, Some("该账号暂无有效额度快照".into())));
+                return Ok((None, false, Some("该账号暂无有效额度快照".into()), false));
             }
             let prev = match active_key.as_deref() {
                 Some(k) => latest_effective_quota_conn(&tx, provider, Some(k))?,
@@ -495,6 +542,7 @@ impl Store {
                     Some(prev),
                     false,
                     Some("新载荷未包含有效额度数据，已保留上次有效快照".into()),
+                    false,
                 ));
             }
             let msg = if active_key.is_some() {
@@ -503,7 +551,7 @@ impl Store {
                 "暂无有效额度快照"
             };
             tx.commit()?;
-            return Ok((None, false, Some(msg.into())));
+            return Ok((None, false, Some(msg.into()), false));
         }
 
         let existing_raw: Option<String> = tx
@@ -518,14 +566,14 @@ impl Store {
             if quota_has_effective_data(&existing) {
                 if let Some(payload) = payload_without_timestamp {
                     if existing.source_kind == "live_query" {
-                        return Ok((Some(existing), false, Some("已保留上次官方额度".into())));
+                        return Ok((Some(existing), false, Some("已保留上次官方额度".into()), false));
                     }
                     // Resolve relative reset times against the old observation before comparing.
                     // Rewriting the same file must not move either the quota time or its reset.
                     let at_previous_time =
                         crate::quota::parse_antigravity_statusline_value(payload, existing.checked_at)?;
                     if at_previous_time == existing || serde_json::to_string(&at_previous_time)? == raw {
-                        return Ok((Some(existing), false, None));
+                        return Ok((Some(existing), false, None, false));
                     }
                 }
                 if existing.source_kind == "live_query"
@@ -545,6 +593,7 @@ impl Store {
                         Some(existing),
                         false,
                         Some("已有较新的官方查询结果，已保留官方额度".into()),
+                        false,
                     ));
                 }
                 if stored.checked_at < existing.checked_at {
@@ -561,6 +610,7 @@ impl Store {
                         Some(existing),
                         false,
                         Some("检测到更早时间的旧快照，已保留较新快照".into()),
+                        false,
                     ));
                 }
                 if existing == stored {
@@ -577,6 +627,7 @@ impl Store {
                         Some(existing),
                         false,
                         Some("未检测到更新的快照，以下为上次采集结果".into()),
+                        false,
                     ));
                 }
             }
@@ -593,7 +644,7 @@ impl Store {
             tx.execute("INSERT OR REPLACE INTO last_quota VALUES (1,?1)", [&encoded])?;
         }
         tx.commit()?;
-        Ok((Some(stored), true, None))
+        Ok((Some(stored), true, None, false))
     }
 }
 
@@ -646,6 +697,18 @@ fn active_quota_timestamp_conn(db: &Connection, provider: &str) -> Result<Option
         (None, Some(b)) => Some(b),
         (None, None) => None,
     })
+}
+
+fn quota_generation_meta_key(provider: &str) -> String {
+    format!("quota_generation:{provider}")
+}
+
+fn quota_generation_conn(db: &Connection, provider: &str) -> Result<i64> {
+    let key = quota_generation_meta_key(provider);
+    let raw: Option<String> = db
+        .query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0))
+        .optional()?;
+    Ok(raw.and_then(|s| s.parse::<i64>().ok()).unwrap_or(0))
 }
 
 fn set_active_quota_account_key_tx(

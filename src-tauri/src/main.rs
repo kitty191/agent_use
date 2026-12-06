@@ -17,7 +17,6 @@ struct App {
     data_dir: PathBuf,
     explicit_statusline_path: Option<PathBuf>,
     deepseek_key_store: Arc<dyn deepseek::DeepSeekKeyStore>,
-    deepseek_balance_url: String,
     querying: Mutex<HashSet<String>>,
     monitors: Mutex<HashMap<String, Arc<Mutex<usage::MultiMonitor>>>>,
     expanded_size: Mutex<(f64, f64)>,
@@ -198,13 +197,24 @@ async fn refresh_provider_quota_inner(
     app: &App,
     id: &str,
 ) -> Result<quota::QuotaRefreshResult, String> {
+    // Key DeepSeek in-flight deduplication by credential generation so switching to Account B
+    // while Account A's HTTP call is still pending refreshes B immediately without blocking.
+    let lock_key = if id == "deepseek" {
+        let gen = app
+            .db
+            .quota_generation("deepseek")
+            .map_err(|e| e.to_string())?;
+        format!("deepseek:gen:{gen}")
+    } else {
+        id.to_string()
+    };
     {
         let mut active = app.querying.lock().map_err(|e| e.to_string())?;
-        if !active.insert(id.to_string()) {
+        if !active.insert(lock_key.clone()) {
             return Err("正在查询该平台额度".into());
         }
     }
-    let _guard = ProviderQueryGuard(&app.querying, id.to_string());
+    let _guard = ProviderQueryGuard(&app.querying, lock_key);
 
     if id == "codex" {
         let codex = app.db.enabled_agent("codex").map_err(|e| e.to_string())?;
@@ -225,6 +235,7 @@ async fn refresh_provider_quota_inner(
             message: note,
             error: None,
             retry_after_secs: None,
+            stale: false,
         });
     }
 
@@ -247,11 +258,11 @@ async fn refresh_provider_quota_inner(
 
     if id == "deepseek" {
         let env_key = deepseek::env_api_key();
-        return deepseek::refresh_balance_with_store(
+        // Production always sends real API keys strictly to official https://api.deepseek.com/user/balance.
+        return deepseek::refresh_official_balance_with_store(
             &app.db,
             app.deepseek_key_store.as_ref(),
             env_key.as_deref(),
-            &app.deepseek_balance_url,
             std::time::Duration::from_secs(20),
         )
         .await
@@ -269,6 +280,7 @@ async fn refresh_provider_quota_inner(
         message: Some("当前平台暂无可自动读取的在线额度来源".into()),
         error: None,
         retry_after_secs: None,
+        stale: false,
     })
 }
 #[tauri::command]
@@ -421,18 +433,12 @@ fn main() {
                     eprintln!("[agent-use] antigravity history repair deferred: {err}");
                 }
             }
-            let deepseek_balance_url = std::env::var("AGENT_USE_DEEPSEEK_BALANCE_URL")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| deepseek::DEFAULT_BALANCE_URL.to_string());
             app.manage(App {
                 db: Arc::new(db),
                 home,
                 data_dir: path,
                 explicit_statusline_path,
                 deepseek_key_store: Arc::new(deepseek::MacKeychainStore::new()),
-                deepseek_balance_url,
                 querying: Mutex::default(),
                 monitors: Mutex::default(),
                 expanded_size: Mutex::new((660.0, 800.0)),

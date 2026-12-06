@@ -1020,6 +1020,13 @@ p {
   color: var(--text-secondary);
 }
 
+.overview-prov-meta {
+  font-size: 11px;
+  color: var(--warn-text);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
 .tone-text-healthy {
   color: var(--neon-healthy);
 }

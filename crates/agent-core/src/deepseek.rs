@@ -3,7 +3,7 @@ use crate::{
     store::Store,
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -356,8 +356,9 @@ pub fn set_api_key_with_store(
     api_key: &str,
 ) -> Result<()> {
     key_store.set_stored(api_key)?;
-    // Always wipe previous account's cached balance whenever key is configured/replaced.
-    store.clear_quota_for("deepseek")?;
+    // Always wipe previous account's cached balance and bump generation atomically so any
+    // in-flight refresh from the previous account is discarded.
+    store.clear_quota_and_bump_generation("deepseek")?;
     Ok(())
 }
 
@@ -366,8 +367,9 @@ pub fn remove_api_key_with_store(
     key_store: &dyn DeepSeekKeyStore,
 ) -> Result<()> {
     key_store.delete_stored()?;
-    // Always wipe previous account's cached balance whenever key is removed.
-    store.clear_quota_for("deepseek")?;
+    // Always wipe previous account's cached balance and bump generation atomically so any
+    // in-flight refresh cannot resurrect cleared balance.
+    store.clear_quota_and_bump_generation("deepseek")?;
     Ok(())
 }
 
@@ -566,6 +568,25 @@ pub fn cached_balance_for_current_key(
     Ok(cached)
 }
 
+/// Production entry point: strictly locked to official `https://api.deepseek.com/user/balance`
+/// so real API keys are never sent to any overridden endpoint.
+pub async fn refresh_official_balance_with_store(
+    store: &Store,
+    key_store: &dyn DeepSeekKeyStore,
+    env_override: Option<&str>,
+    limit: Duration,
+) -> Result<QuotaRefreshResult> {
+    refresh_balance_with_curl_bin(
+        store,
+        key_store,
+        env_override,
+        Path::new("/usr/bin/curl"),
+        DEFAULT_BALANCE_URL,
+        limit,
+    )
+    .await
+}
+
 pub async fn refresh_balance_with_store(
     store: &Store,
     key_store: &dyn DeepSeekKeyStore,
@@ -593,6 +614,7 @@ pub async fn refresh_balance_with_curl_bin(
     limit: Duration,
 ) -> Result<QuotaRefreshResult> {
     store.enabled_agent("deepseek")?;
+    let start_gen = store.quota_generation("deepseek")?;
     let Some((api_key, _)) = resolve_api_key(key_store, env_override)? else {
         return Ok(QuotaRefreshResult {
             quota: None,
@@ -600,22 +622,64 @@ pub async fn refresh_balance_with_curl_bin(
             message: Some("尚未配置 DeepSeek API Key，请在「平台与设置」中连接 DeepSeek API".into()),
             error: None,
             retry_after_secs: None,
+            stale: false,
         });
     };
 
     let account_id = key_fingerprint(&api_key);
+    let is_still_current = || -> Result<bool> {
+        if store.quota_generation("deepseek")? != start_gen {
+            return Ok(false);
+        }
+        let current_fp = resolve_api_key(key_store, env_override)?
+            .and_then(|(k, _)| key_fingerprint(&k));
+        Ok(current_fp == account_id)
+    };
+
     match query_balance_with_curl_bin(curl_bin, balance_url, &api_key, limit).await {
         Ok(live_q) => {
-            let (effective, _updated, _note) = store.merge_quota_for("deepseek", &live_q)?;
+            if !is_still_current()? {
+                return Ok(QuotaRefreshResult {
+                    quota: None,
+                    fresh: false,
+                    message: None,
+                    error: None,
+                    retry_after_secs: None,
+                    stale: true,
+                });
+            }
+            let (effective, _updated, _note, stale) =
+                store.merge_quota_for_generation("deepseek", start_gen, &live_q)?;
+            if stale || !is_still_current()? {
+                return Ok(QuotaRefreshResult {
+                    quota: None,
+                    fresh: false,
+                    message: None,
+                    error: None,
+                    retry_after_secs: None,
+                    stale: true,
+                });
+            }
             Ok(QuotaRefreshResult {
                 quota: effective.or(Some(live_q)),
                 fresh: true,
                 message: None,
                 error: None,
                 retry_after_secs: None,
+                stale: false,
             })
         }
         Err(err) => {
+            if !is_still_current()? {
+                return Ok(QuotaRefreshResult {
+                    quota: None,
+                    fresh: false,
+                    message: None,
+                    error: None,
+                    retry_after_secs: None,
+                    stale: true,
+                });
+            }
             let err_msg = sanitize_secret(&err.to_string(), &api_key);
             let retry_after_secs = if err_msg.contains("限流") {
                 Some(300)
@@ -623,6 +687,16 @@ pub async fn refresh_balance_with_curl_bin(
                 Some(120)
             };
             let cached = store.cached_quota_for("deepseek", account_id.as_deref())?;
+            if !is_still_current()? {
+                return Ok(QuotaRefreshResult {
+                    quota: None,
+                    fresh: false,
+                    message: None,
+                    error: None,
+                    retry_after_secs: None,
+                    stale: true,
+                });
+            }
             let note = if cached.is_some() {
                 format!("{err_msg}，已保留上次查询余额")
             } else {
@@ -634,6 +708,7 @@ pub async fn refresh_balance_with_curl_bin(
                 message: Some(note),
                 error: Some(err_msg),
                 retry_after_secs,
+                stale: false,
             })
         }
     }
@@ -650,14 +725,18 @@ pub struct ParsedDeepSeekRecord {
     pub cache_read: Option<i64>,
     pub output: Option<i64>,
     pub source_code: &'static str,
+    pub is_final: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DeepSeekImportResult {
     pub imported: usize,
+    pub updated: usize,
+    pub in_progress: usize,
     pub duplicates: usize,
     pub cross_client_overlaps: usize,
-    pub skipped_unverified: usize,
+    pub skipped_other_platform: usize,
+    pub unverifiable: usize,
     pub total_tokens_imported: i64,
 }
 
@@ -765,27 +844,309 @@ fn extract_usage_tokens(usage: &Value) -> Option<(i64, Option<i64>, Option<i64>,
     None
 }
 
-fn parse_single_event(val: &Value, default_source: &str) -> Option<ParsedDeepSeekRecord> {
-    let obj = val.as_object()?;
-    let event_type = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+fn is_deepseek_model(model: &str) -> bool {
+    model.trim().to_ascii_lowercase().contains("deepseek")
+}
 
-    // Support Codex `token_usage_record` / Claude `assistant` third-party exports when model is DeepSeek.
-    if event_type == "token_usage_record" {
-        let p = obj.get("payload")?.as_object()?;
-        if let Some(model) = p.get("model").and_then(|v| v.as_str()) {
-            if !model.to_ascii_lowercase().contains("deepseek") {
-                return None;
+/// Classifies an explicit provider/endpoint hint string:
+/// - `Some(true)`  -> explicitly identifies DeepSeek
+/// - `Some(false)` -> explicitly identifies another competing platform
+/// - `None`        -> neutral/unrecognized
+fn classify_provider_hint(hint: &str) -> Option<bool> {
+    let lower = hint.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    if lower.contains("deepseek") {
+        return Some(true);
+    }
+    const OTHER_PLATFORMS: &[&str] = &[
+        "openai",
+        "api.openai.com",
+        "anthropic",
+        "api.anthropic.com",
+        "claude",
+        "google",
+        "gemini",
+        "generativelanguage.googleapis.com",
+        "vertex",
+        "qwen",
+        "dashscope",
+        "moonshot",
+        "kimi",
+        "zhipu",
+        "bigmodel",
+        "baichuan",
+        "minimax",
+        "mistral",
+        "cohere",
+        "xai",
+        "api.x.ai",
+        "grok",
+        "perplexity",
+    ];
+    if OTHER_PLATFORMS.iter().any(|p| lower.contains(p)) {
+        return Some(false);
+    }
+    None
+}
+
+fn first_nonempty_str<'a>(
+    obj: &'a serde_json::Map<String, Value>,
+    inner: Option<&'a serde_json::Map<String, Value>>,
+    keys: &[&str],
+) -> Option<&'a str> {
+    for &k in keys {
+        if let Some(s) = obj
+            .get(k)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s);
+        }
+        if let Some(inner_obj) = inner {
+            if let Some(s) = inner_obj
+                .get(k)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(s);
             }
         }
-        let response_id = p
+    }
+    None
+}
+
+fn detect_is_final(
+    obj: &serde_json::Map<String, Value>,
+    inner: Option<&serde_json::Map<String, Value>>,
+    event_type: &str,
+) -> bool {
+    // 1. Explicit boolean finality flags always win.
+    for key in ["is_final", "final", "stream_finished", "done"] {
+        if let Some(b) = obj
+            .get(key)
+            .or_else(|| inner.and_then(|r| r.get(key)))
+            .and_then(|v| v.as_bool())
+        {
+            return b;
+        }
+    }
+    for key in ["in_progress", "partial"] {
+        if obj
+            .get(key)
+            .or_else(|| inner.and_then(|r| r.get(key)))
+            .and_then(|v| v.as_bool())
+            == Some(true)
+        {
+            return false;
+        }
+    }
+
+    // 2. Explicit streaming event types.
+    let et = event_type.trim().to_ascii_lowercase();
+    if matches!(
+        et.as_str(),
+        "response.in_progress"
+            | "response.created"
+            | "response.queued"
+            | "response.output_item.added"
+            | "response.content_part.added"
+            | "response.output_text.delta"
+            | "message_start"
+            | "content_block_delta"
+    ) {
+        return false;
+    }
+    if et == "message_delta" {
+        let stop_reason = obj
+            .get("delta")
+            .and_then(|d| d.as_object())
+            .and_then(|d| d.get("stop_reason"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        return stop_reason.is_some();
+    }
+    if matches!(et.as_str(), "response.completed" | "message_stop") {
+        return true;
+    }
+
+    // 3. Explicit status strings.
+    if let Some(st) = first_nonempty_str(obj, inner, &["status", "state"]) {
+        let lower = st.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "in_progress" | "streaming" | "partial" | "queued" | "running" | "pending" | "incomplete"
+        ) {
+            return false;
+        }
+        if matches!(lower.as_str(), "completed" | "done" | "finished" | "succeeded") {
+            return true;
+        }
+    }
+
+    // 4. Chat Completions chunk (`object == "chat.completion.chunk"`):
+    // DeepSeek/OpenAI official final usage chunk sends `choices: []` or a non-null `finish_reason`.
+    // In-progress chunks have non-empty `choices` where every `finish_reason` is null/missing.
+    let object_kind = first_nonempty_str(obj, inner, &["object"]).unwrap_or("");
+    if object_kind.eq_ignore_ascii_case("chat.completion.chunk") {
+        if let Some(choices) = obj
+            .get("choices")
+            .or_else(|| inner.and_then(|r| r.get("choices")))
+            .and_then(|v| v.as_array())
+        {
+            if !choices.is_empty() {
+                let any_finished = choices.iter().any(|c| {
+                    c.as_object()
+                        .and_then(|co| co.get("finish_reason"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .is_some_and(|s| !s.is_empty())
+                });
+                return any_finished;
+            }
+        }
+        return true;
+    }
+
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EventParseOutcome {
+    Accepted(ParsedDeepSeekRecord),
+    OtherPlatform,
+    Unverifiable,
+}
+
+fn event_looks_other_platform(val: &Value) -> bool {
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    let event_type = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let inner = match event_type {
+        "token_usage_record" => obj.get("payload").and_then(|v| v.as_object()),
+        "assistant" => obj.get("message").and_then(|v| v.as_object()),
+        _ => obj.get("response").and_then(|v| v.as_object()),
+    };
+    if let Some(model) = first_nonempty_str(obj, inner, &["model"]) {
+        return !is_deepseek_model(model);
+    }
+    if let Some(hint) = first_nonempty_str(
+        obj,
+        inner,
+        &["provider", "vendor", "api_provider", "endpoint", "base_url", "url"],
+    ) {
+        return classify_provider_hint(hint) == Some(false);
+    }
+    false
+}
+
+fn verify_deepseek_attribution(
+    obj: &serde_json::Map<String, Value>,
+    inner: Option<&serde_json::Map<String, Value>>,
+    raw_source: Option<&str>,
+    source_code: &'static str,
+    is_third_party_format: bool,
+    batch_has_other_platform: bool,
+) -> Option<EventParseOutcome> {
+    let model = first_nonempty_str(obj, inner, &["model"]);
+    let provider_hint = first_nonempty_str(
+        obj,
+        inner,
+        &["provider", "vendor", "api_provider", "endpoint", "base_url", "url"],
+    );
+    let provider_cls = provider_hint.and_then(classify_provider_hint);
+
+    // 1. Explicit other model or competing provider -> skip as OtherPlatform.
+    if let Some(m) = model {
+        if !is_deepseek_model(m) {
+            return Some(EventParseOutcome::OtherPlatform);
+        }
+    }
+    if provider_cls == Some(false) {
+        return Some(EventParseOutcome::OtherPlatform);
+    }
+
+    // 2. Strong positive DeepSeek evidence (model contains "deepseek" OR provider/endpoint contains "deepseek").
+    let has_strong_evidence =
+        model.is_some_and(is_deepseek_model) || provider_cls == Some(true);
+    if has_strong_evidence {
+        return None;
+    }
+
+    // 3. No `model` and no DeepSeek `provider`/`base_url`:
+    // Any third-party client record, third-party format (`token_usage_record`/`assistant`),
+    // mixed log containing other platforms, or record without explicit source attribution
+    // MUST be marked "无法核验" (Unverifiable) instead of silently attributing to DeepSeek!
+    if is_third_party_format
+        || source_code == SOURCE_THIRD_PARTY_CLIENT
+        || batch_has_other_platform
+    {
+        return Some(EventParseOutcome::Unverifiable);
+    }
+    let Some(rs) = raw_source.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Some(EventParseOutcome::Unverifiable);
+    };
+    let rs_lower = rs.to_ascii_lowercase();
+    if matches!(
+        rs_lower.as_str(),
+        "open_platform_api" | "web_or_desktop" | "deepseek_api" | "deepseek_web" | "deepseek_desktop"
+    ) || rs_lower.contains("deepseek")
+    {
+        return None;
+    }
+
+    Some(EventParseOutcome::Unverifiable)
+}
+
+fn parse_single_event(
+    val: &Value,
+    default_source: &str,
+    batch_has_other_platform: bool,
+) -> EventParseOutcome {
+    let Some(obj) = val.as_object() else {
+        return EventParseOutcome::Unverifiable;
+    };
+    let event_type = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+
+    // Support Codex `token_usage_record` / Claude `assistant` third-party exports ONLY when
+    // model or provider/endpoint proves DeepSeek attribution.
+    if event_type == "token_usage_record" {
+        let Some(p) = obj.get("payload").and_then(|v| v.as_object()) else {
+            return EventParseOutcome::Unverifiable;
+        };
+        if let Some(reject) = verify_deepseek_attribution(
+            obj,
+            Some(p),
+            None,
+            SOURCE_THIRD_PARTY_CLIENT,
+            true,
+            batch_has_other_platform,
+        ) {
+            return reject;
+        }
+        let Some(response_id) = p
             .get("response_id")
             .and_then(|v| v.as_str())
             .map(str::trim)
-            .filter(|s| !s.is_empty())?
-            .to_string();
-        let (at, at_ns) = parse_timestamp_pair(obj.get("timestamp"))?;
-        let usage = p.get("usage")?;
-        let (tokens, input, cache_read, output) = extract_usage_tokens(usage)?;
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+        else {
+            return EventParseOutcome::Unverifiable;
+        };
+        let Some((at, at_ns)) = parse_timestamp_pair(obj.get("timestamp")) else {
+            return EventParseOutcome::Unverifiable;
+        };
+        let Some(usage) = p.get("usage") else {
+            return EventParseOutcome::Unverifiable;
+        };
+        let Some((tokens, input, cache_read, output)) = extract_usage_tokens(usage) else {
+            return EventParseOutcome::Unverifiable;
+        };
         let session = p
             .get("session_id")
             .and_then(|v| v.as_str())
@@ -793,7 +1154,8 @@ fn parse_single_event(val: &Value, default_source: &str) -> Option<ParsedDeepSee
             .filter(|s| !s.is_empty())
             .unwrap_or(SOURCE_THIRD_PARTY_CLIENT)
             .to_string();
-        return Some(ParsedDeepSeekRecord {
+        let is_final = detect_is_final(obj, Some(p), event_type);
+        return EventParseOutcome::Accepted(ParsedDeepSeekRecord {
             session,
             response_id,
             at,
@@ -803,25 +1165,42 @@ fn parse_single_event(val: &Value, default_source: &str) -> Option<ParsedDeepSee
             cache_read,
             output,
             source_code: SOURCE_THIRD_PARTY_CLIENT,
+            is_final,
         });
     }
 
     if event_type == "assistant" {
-        let m = obj.get("message")?.as_object()?;
-        if let Some(model) = m.get("model").and_then(|v| v.as_str()) {
-            if !model.to_ascii_lowercase().contains("deepseek") {
-                return None;
-            }
+        let Some(m) = obj.get("message").and_then(|v| v.as_object()) else {
+            return EventParseOutcome::Unverifiable;
+        };
+        if let Some(reject) = verify_deepseek_attribution(
+            obj,
+            Some(m),
+            None,
+            SOURCE_THIRD_PARTY_CLIENT,
+            true,
+            batch_has_other_platform,
+        ) {
+            return reject;
         }
-        let response_id = m
+        let Some(response_id) = m
             .get("id")
             .and_then(|v| v.as_str())
             .map(str::trim)
-            .filter(|s| !s.is_empty())?
-            .to_string();
-        let (at, at_ns) = parse_timestamp_pair(obj.get("timestamp"))?;
-        let usage = m.get("usage")?;
-        let (tokens, input, cache_read, output) = extract_usage_tokens(usage)?;
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+        else {
+            return EventParseOutcome::Unverifiable;
+        };
+        let Some((at, at_ns)) = parse_timestamp_pair(obj.get("timestamp")) else {
+            return EventParseOutcome::Unverifiable;
+        };
+        let Some(usage) = m.get("usage") else {
+            return EventParseOutcome::Unverifiable;
+        };
+        let Some((tokens, input, cache_read, output)) = extract_usage_tokens(usage) else {
+            return EventParseOutcome::Unverifiable;
+        };
         let session = obj
             .get("sessionId")
             .and_then(|v| v.as_str())
@@ -829,7 +1208,8 @@ fn parse_single_event(val: &Value, default_source: &str) -> Option<ParsedDeepSee
             .filter(|s| !s.is_empty())
             .unwrap_or(SOURCE_THIRD_PARTY_CLIENT)
             .to_string();
-        return Some(ParsedDeepSeekRecord {
+        let is_final = detect_is_final(obj, Some(m), event_type);
+        return EventParseOutcome::Accepted(ParsedDeepSeekRecord {
             session,
             response_id,
             at,
@@ -839,43 +1219,65 @@ fn parse_single_event(val: &Value, default_source: &str) -> Option<ParsedDeepSee
             cache_read,
             output,
             source_code: SOURCE_THIRD_PARTY_CLIENT,
+            is_final,
         });
     }
 
     // Standard DeepSeek Chat Completions, Responses API (including response.completed stream event),
     // or normalized DeepSeek usage record JSON.
     let inner_resp = obj.get("response").and_then(|v| v.as_object());
-    let usage = obj
+
+    let raw_source = first_nonempty_str(
+        obj,
+        inner_resp,
+        &["source", "source_type", "origin", "client"],
+    );
+    let source_code = normalize_source_code(raw_source, default_source);
+
+    if let Some(reject) = verify_deepseek_attribution(
+        obj,
+        inner_resp,
+        raw_source,
+        source_code,
+        false,
+        batch_has_other_platform,
+    ) {
+        return reject;
+    }
+
+    let Some(usage) = obj
         .get("usage")
         .filter(|v| v.is_object())
-        .or_else(|| inner_resp.and_then(|r| r.get("usage")).filter(|v| v.is_object()))?;
+        .or_else(|| inner_resp.and_then(|r| r.get("usage")).filter(|v| v.is_object()))
+    else {
+        return EventParseOutcome::Unverifiable;
+    };
 
-    let response_id = obj
+    let Some(response_id) = obj
         .get("response_id")
         .or_else(|| obj.get("id"))
         .or_else(|| inner_resp.and_then(|r| r.get("id")))
         .and_then(|v| v.as_str())
         .map(str::trim)
-        .filter(|s| !s.is_empty())?
-        .to_string();
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+    else {
+        return EventParseOutcome::Unverifiable;
+    };
 
-    let (at, at_ns) = parse_timestamp_pair(
+    let Some((at, at_ns)) = parse_timestamp_pair(
         obj.get("timestamp")
             .or_else(|| obj.get("created_at"))
             .or_else(|| obj.get("created"))
             .or_else(|| inner_resp.and_then(|r| r.get("created_at")))
             .or_else(|| inner_resp.and_then(|r| r.get("created"))),
-    )?;
+    ) else {
+        return EventParseOutcome::Unverifiable;
+    };
 
-    let (tokens, input, cache_read, output) = extract_usage_tokens(usage)?;
-
-    let raw_source = obj
-        .get("source")
-        .or_else(|| obj.get("source_type"))
-        .or_else(|| obj.get("origin"))
-        .or_else(|| obj.get("client"))
-        .and_then(|v| v.as_str());
-    let source_code = normalize_source_code(raw_source, default_source);
+    let Some((tokens, input, cache_read, output)) = extract_usage_tokens(usage) else {
+        return EventParseOutcome::Unverifiable;
+    };
 
     let session = obj
         .get("session_id")
@@ -887,7 +1289,9 @@ fn parse_single_event(val: &Value, default_source: &str) -> Option<ParsedDeepSee
         .unwrap_or(source_code)
         .to_string();
 
-    Some(ParsedDeepSeekRecord {
+    let is_final = detect_is_final(obj, inner_resp, event_type);
+
+    EventParseOutcome::Accepted(ParsedDeepSeekRecord {
         session,
         response_id,
         at,
@@ -897,6 +1301,7 @@ fn parse_single_event(val: &Value, default_source: &str) -> Option<ParsedDeepSee
         cache_read,
         output,
         source_code,
+        is_final,
     })
 }
 
@@ -945,35 +1350,59 @@ fn collect_raw_values(content: &str) -> Result<Vec<Value>> {
     Ok(out)
 }
 
-/// Parses verified DeepSeek usage records, collapsing streaming chunks with identical `response_id`
-/// down to the single final usage record.
-pub fn parse_usage_records(
-    content: &str,
-    default_source: &str,
-) -> Result<(Vec<ParsedDeepSeekRecord>, usize)> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedUsageBatch {
+    pub records: Vec<ParsedDeepSeekRecord>,
+    pub skipped_other_platform: usize,
+    pub unverifiable: usize,
+}
+
+fn should_replace_stream_record(
+    existing: &ParsedDeepSeekRecord,
+    incoming: &ParsedDeepSeekRecord,
+) -> bool {
+    if incoming.is_final && !existing.is_final {
+        return true;
+    }
+    if !incoming.is_final && existing.is_final {
+        return false;
+    }
+    incoming.tokens > existing.tokens
+        || (incoming.tokens == existing.tokens && incoming.at_ns >= existing.at_ns)
+}
+
+/// Parses verified DeepSeek usage records, rejecting other platforms, flagging unattributed
+/// third-party/mixed records as unverifiable, and collapsing streaming chunks with identical
+/// `response_id` down to the final usage record.
+pub fn parse_usage_batch(content: &str, default_source: &str) -> Result<ParsedUsageBatch> {
     let raw_values = collect_raw_values(content)?;
+    let batch_has_other_platform = raw_values.iter().any(event_looks_other_platform);
+
     let mut by_response: HashMap<String, ParsedDeepSeekRecord> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
-    let mut skipped_unverified = 0usize;
+    let mut skipped_other_platform = 0usize;
+    let mut unverifiable = 0usize;
 
     for val in &raw_values {
-        match parse_single_event(val, default_source) {
-            Some(rec) => {
+        match parse_single_event(val, default_source, batch_has_other_platform) {
+            EventParseOutcome::Accepted(rec) => {
                 if !by_response.contains_key(&rec.response_id) {
                     order.push(rec.response_id.clone());
                 }
-                // Streaming chunks with the same response_id: keep final usage (later chunk / higher total).
                 by_response
                     .entry(rec.response_id.clone())
                     .and_modify(|existing| {
-                        if rec.tokens >= existing.tokens {
+                        if should_replace_stream_record(existing, &rec) {
                             *existing = rec.clone();
                         }
                     })
                     .or_insert(rec);
             }
-            None => {
-                skipped_unverified += 1;
+            EventParseOutcome::OtherPlatform => {
+                skipped_other_platform += 1;
+            }
+            EventParseOutcome::Unverifiable => {
+                unverifiable += 1;
             }
         }
     }
@@ -982,7 +1411,22 @@ pub fn parse_usage_records(
         .into_iter()
         .filter_map(|id| by_response.remove(&id))
         .collect();
-    Ok((records, skipped_unverified))
+    Ok(ParsedUsageBatch {
+        records,
+        skipped_other_platform,
+        unverifiable,
+    })
+}
+
+pub fn parse_usage_records(
+    content: &str,
+    default_source: &str,
+) -> Result<(Vec<ParsedDeepSeekRecord>, usize)> {
+    let batch = parse_usage_batch(content, default_source)?;
+    Ok((
+        batch.records,
+        batch.skipped_other_platform + batch.unverifiable,
+    ))
 }
 
 pub fn import_usage_records(
@@ -990,63 +1434,185 @@ pub fn import_usage_records(
     content: &str,
     default_source: &str,
 ) -> Result<DeepSeekImportResult> {
-    let (records, skipped_unverified) = parse_usage_records(content, default_source)?;
+    let batch = parse_usage_batch(content, default_source)?;
     let mut db = store.connect()?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
     let mut imported = 0usize;
+    let mut updated = 0usize;
+    let mut in_progress = 0usize;
     let mut duplicates = 0usize;
     let mut cross_client_overlaps = 0usize;
     let mut total_tokens_imported = 0i64;
 
-    for rec in records {
-        let already_deepseek: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM usage WHERE provider='deepseek' AND response=?1)",
-            [&rec.response_id],
-            |r| r.get(0),
-        )?;
-        if already_deepseek {
-            duplicates += 1;
-            continue;
-        }
+    for rec in batch.records {
+        let existing: Option<(i64, i64, i64)> = tx
+            .query_row(
+                "SELECT rowid, tokens, complete
+                 FROM usage
+                 WHERE provider='deepseek' AND response=?1
+                 ORDER BY complete DESC, tokens DESC
+                 LIMIT 1",
+                [&rec.response_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
 
-        let exists_other_client: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM usage WHERE provider IN ('codex', 'claude') AND response=?1)",
-            [&rec.response_id],
-            |r| r.get(0),
-        )?;
-        if exists_other_client {
-            cross_client_overlaps += 1;
+        match existing {
+            None => {
+                if rec.is_final {
+                    let exists_other_client: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM usage WHERE provider IN ('codex', 'claude') AND response=?1)",
+                        [&rec.response_id],
+                        |r| r.get(0),
+                    )?;
+                    if exists_other_client {
+                        cross_client_overlaps += 1;
+                    }
+                    tx.execute(
+                        "INSERT INTO usage(
+                            provider, session, response, at, tokens, at_ns, complete,
+                            input_tokens, cache_read_tokens, output_tokens, legacy,
+                            input_at_ns, cache_read_at_ns, output_at_ns, source_label
+                         ) VALUES('deepseek', ?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8, 0, ?5, ?5, ?5, ?9)",
+                        params![
+                            rec.session,
+                            rec.response_id,
+                            rec.at,
+                            rec.tokens,
+                            rec.at_ns,
+                            rec.input,
+                            rec.cache_read,
+                            rec.output,
+                            rec.source_code
+                        ],
+                    )?;
+                    imported += 1;
+                    total_tokens_imported = total_tokens_imported.saturating_add(rec.tokens);
+                } else {
+                    // Store streaming in-progress record with complete=0 so verified totals never count intermediate chunks.
+                    tx.execute(
+                        "INSERT INTO usage(
+                            provider, session, response, at, tokens, at_ns, complete,
+                            input_tokens, cache_read_tokens, output_tokens, legacy,
+                            input_at_ns, cache_read_at_ns, output_at_ns, source_label
+                         ) VALUES('deepseek', ?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, 0, ?5, ?5, ?5, ?9)",
+                        params![
+                            rec.session,
+                            rec.response_id,
+                            rec.at,
+                            rec.tokens,
+                            rec.at_ns,
+                            rec.input,
+                            rec.cache_read,
+                            rec.output,
+                            rec.source_code
+                        ],
+                    )?;
+                    in_progress += 1;
+                }
+            }
+            Some((rowid, ex_tokens, ex_complete)) => {
+                if rec.is_final && ex_complete == 0 {
+                    // Upgrade pending in-progress chunk to verified final usage (1 single row).
+                    let exists_other_client: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM usage WHERE provider IN ('codex', 'claude') AND response=?1)",
+                        [&rec.response_id],
+                        |r| r.get(0),
+                    )?;
+                    if exists_other_client {
+                        cross_client_overlaps += 1;
+                    }
+                    tx.execute(
+                        "DELETE FROM usage WHERE provider='deepseek' AND response=?1 AND rowid!=?2",
+                        params![rec.response_id, rowid],
+                    )?;
+                    tx.execute(
+                        "UPDATE usage
+                         SET session=?1, at=?2, tokens=?3, at_ns=?4, complete=1,
+                             input_tokens=?5, cache_read_tokens=?6, output_tokens=?7,
+                             legacy=0, input_at_ns=?4, cache_read_at_ns=?4, output_at_ns=?4,
+                             source_label=?8
+                         WHERE rowid=?9",
+                        params![
+                            rec.session,
+                            rec.at,
+                            rec.tokens,
+                            rec.at_ns,
+                            rec.input,
+                            rec.cache_read,
+                            rec.output,
+                            rec.source_code,
+                            rowid
+                        ],
+                    )?;
+                    updated += 1;
+                    total_tokens_imported = total_tokens_imported.saturating_add(rec.tokens);
+                } else if rec.is_final && ex_complete == 1 && rec.tokens > ex_tokens {
+                    // Correct legacy/intermediate already-stored row when a higher final usage record arrives.
+                    tx.execute(
+                        "DELETE FROM usage WHERE provider='deepseek' AND response=?1 AND rowid!=?2",
+                        params![rec.response_id, rowid],
+                    )?;
+                    tx.execute(
+                        "UPDATE usage
+                         SET session=?1, at=?2, tokens=?3, at_ns=?4, complete=1,
+                             input_tokens=?5, cache_read_tokens=?6, output_tokens=?7,
+                             legacy=0, input_at_ns=?4, cache_read_at_ns=?4, output_at_ns=?4,
+                             source_label=?8
+                         WHERE rowid=?9",
+                        params![
+                            rec.session,
+                            rec.at,
+                            rec.tokens,
+                            rec.at_ns,
+                            rec.input,
+                            rec.cache_read,
+                            rec.output,
+                            rec.source_code,
+                            rowid
+                        ],
+                    )?;
+                    updated += 1;
+                    total_tokens_imported =
+                        total_tokens_imported.saturating_add(rec.tokens - ex_tokens);
+                } else if !rec.is_final && ex_complete == 0 && rec.tokens > ex_tokens {
+                    tx.execute(
+                        "UPDATE usage
+                         SET session=?1, at=?2, tokens=?3, at_ns=?4, complete=0,
+                             input_tokens=?5, cache_read_tokens=?6, output_tokens=?7,
+                             legacy=0, input_at_ns=?4, cache_read_at_ns=?4, output_at_ns=?4,
+                             source_label=?8
+                         WHERE rowid=?9",
+                        params![
+                            rec.session,
+                            rec.at,
+                            rec.tokens,
+                            rec.at_ns,
+                            rec.input,
+                            rec.cache_read,
+                            rec.output,
+                            rec.source_code,
+                            rowid
+                        ],
+                    )?;
+                    in_progress += 1;
+                } else {
+                    duplicates += 1;
+                }
+            }
         }
-
-        tx.execute(
-            "INSERT INTO usage(
-                provider, session, response, at, tokens, at_ns, complete,
-                input_tokens, cache_read_tokens, output_tokens, legacy,
-                input_at_ns, cache_read_at_ns, output_at_ns, source_label
-             ) VALUES('deepseek', ?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8, 0, ?5, ?5, ?5, ?9)",
-            params![
-                rec.session,
-                rec.response_id,
-                rec.at,
-                rec.tokens,
-                rec.at_ns,
-                rec.input,
-                rec.cache_read,
-                rec.output,
-                rec.source_code
-            ],
-        )?;
-        imported += 1;
-        total_tokens_imported = total_tokens_imported.saturating_add(rec.tokens);
     }
 
     tx.commit()?;
     Ok(DeepSeekImportResult {
         imported,
+        updated,
+        in_progress,
         duplicates,
         cross_client_overlaps,
-        skipped_unverified,
+        skipped_other_platform: batch.skipped_other_platform,
+        unverifiable: batch.unverifiable,
         total_tokens_imported,
     })
 }

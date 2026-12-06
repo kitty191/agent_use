@@ -79,6 +79,8 @@ pub struct QuotaRefreshResult {
     pub error: Option<String>,
     #[serde(default)]
     pub retry_after_secs: Option<u64>,
+    #[serde(default)]
+    pub stale: bool,
 }
 
 pub fn has_explicit_identity(q: &Quota) -> bool {
@@ -1064,6 +1066,7 @@ pub async fn refresh_antigravity_quota(
                             message: note,
                             error: None,
                             retry_after_secs: None,
+                            stale: false,
                         });
                     }
                     // Official CLI succeeded without reporting explicit account identity:
@@ -1074,6 +1077,7 @@ pub async fn refresh_antigravity_quota(
                         message: None,
                         error: None,
                         retry_after_secs: None,
+                        stale: false,
                     });
                 }
                 Err(cli_err) => {
@@ -1100,6 +1104,7 @@ pub async fn refresh_antigravity_quota(
                         message: Some(note),
                         error: Some(err_msg),
                         retry_after_secs,
+                        stale: false,
                     });
                 }
             }
@@ -1123,6 +1128,7 @@ pub async fn refresh_antigravity_quota(
             message: Some(note),
             error: Some(err_msg),
             retry_after_secs: Some(120),
+            stale: false,
         });
     }
 
@@ -1138,6 +1144,7 @@ pub async fn refresh_antigravity_quota(
             message: note,
             error: None,
             retry_after_secs: None,
+            stale: false,
         });
     }
 
@@ -1156,6 +1163,7 @@ pub async fn refresh_antigravity_quota(
         message: Some(msg.into()),
         error: None,
         retry_after_secs: None,
+        stale: false,
     })
 }
 

@@ -5305,6 +5305,7 @@ fn deepseek_usage_import_accounting_dedup_reopen_disable_and_codex_overlap() -> 
         // Chat Completions without total_tokens: prompt=1000 (includes cache hit 800 + miss 200), completion=200 (includes reasoning 120) -> 1200!
         json!({
             "id": "chatcmpl-proto-chat",
+            "model": "deepseek-chat",
             "created": 1796520000,
             "usage": {
                 "prompt_tokens": 1000,
@@ -5320,6 +5321,7 @@ fn deepseek_usage_import_accounting_dedup_reopen_disable_and_codex_overlap() -> 
             "type": "response.completed",
             "response": {
                 "id": "resp-proto-responses",
+                "model": "deepseek-reasoner",
                 "created_at": 1796520010,
                 "usage": {
                     "input_tokens": 1000,
@@ -5333,11 +5335,11 @@ fn deepseek_usage_import_accounting_dedup_reopen_disable_and_codex_overlap() -> 
         // Streaming SSE chunks with identical id: only final usage (500) is kept!
         format!(
             "data: {}",
-            json!({"id":"chatcmpl-stream-1","created":1796520020,"usage":{"prompt_tokens":300,"completion_tokens":50,"total_tokens":350}})
+            json!({"id":"chatcmpl-stream-1","object":"chat.completion.chunk","model":"deepseek-chat","created":1796520020,"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}],"usage":{"prompt_tokens":300,"completion_tokens":50,"total_tokens":350}})
         ),
         format!(
             "data: {}",
-            json!({"id":"chatcmpl-stream-1","created":1796520021,"usage":{"prompt_tokens":300,"completion_tokens":200,"total_tokens":500}})
+            json!({"id":"chatcmpl-stream-1","object":"chat.completion.chunk","model":"deepseek-chat","created":1796520021,"choices":[],"usage":{"prompt_tokens":300,"completion_tokens":200,"total_tokens":500}})
         ),
         "data: [DONE]".to_string(),
     ]
@@ -5517,6 +5519,405 @@ fn deepseek_usage_import_accounting_dedup_reopen_disable_and_codex_overlap() -> 
     assert!(sources
         .iter()
         .any(|s| s.source == "third_party_client" && s.label == "第三方客户端" && s.tokens == 1200));
+
+    Ok(())
+}
+
+#[test]
+fn deepseek_import_rejects_other_models_and_marks_unattributed_third_party_unverifiable(
+) -> anyhow::Result<()> {
+    use chrono::{FixedOffset, NaiveDate};
+
+    let tz = FixedOffset::east_opt(8 * 3600).unwrap();
+    let today = NaiveDate::from_ymd_opt(2026, 12, 6).unwrap();
+    let dir = tempdir()?;
+    let store = Store::open(&dir.path().join("model_filter.sqlite"))?;
+    store.settings(false, || vec![agent("deepseek", "installed")])?;
+    store.select(vec!["deepseek".into()])?;
+
+    // Mixed file containing:
+    // 1. GPT-4o (1200 tokens) -> MUST be skipped as other platform
+    // 2. DeepSeek-chat (900 tokens) -> MUST be imported
+    // 3. Unattributed record missing model & provider -> MUST be marked unverifiable ("无法核验")
+    let mixed_file = [
+        json!({
+            "id": "chatcmpl-gpt4o-1",
+            "model": "gpt-4o",
+            "timestamp": "2026-12-06T10:00:00+08:00",
+            "usage": {"prompt_tokens": 1000, "completion_tokens": 200, "total_tokens": 1200}
+        })
+        .to_string(),
+        json!({
+            "id": "chatcmpl-deepseek-1",
+            "model": "deepseek-chat",
+            "timestamp": "2026-12-06T10:05:00+08:00",
+            "usage": {"prompt_tokens": 700, "completion_tokens": 200, "total_tokens": 900}
+        })
+        .to_string(),
+        json!({
+            "id": "chatcmpl-unknown-model-1",
+            "timestamp": "2026-12-06T10:10:00+08:00",
+            "usage": {"prompt_tokens": 400, "completion_tokens": 100, "total_tokens": 500}
+        })
+        .to_string(),
+    ]
+    .join("\n");
+
+    let res =
+        deepseek::import_usage_records(&store, &mixed_file, deepseek::SOURCE_OPEN_PLATFORM_API)?;
+    assert_eq!(res.imported, 1);
+    assert_eq!(res.skipped_other_platform, 1);
+    assert_eq!(res.unverifiable, 1);
+    assert_eq!(res.total_tokens_imported, 900);
+
+    let stats = history::dashboard_stats_with_tz(&store, Some("deepseek"), today, &tz)?;
+    assert_eq!(stats.tokens_1d, Some(900));
+    assert_eq!(stats.tokens_total, Some(900));
+    assert_eq!(stats.steps_total, 1);
+
+    // Third-party mixed log missing attribution evidence (Codex token_usage_record / Claude assistant / generic third-party)
+    // plus explicit Claude/OpenAI records: ONLY records with DeepSeek evidence can enter!
+    let third_party_log = [
+        json!({
+            "type": "token_usage_record",
+            "timestamp": "2026-12-06T11:00:00+08:00",
+            "payload": {
+                "session_id": "s1",
+                "response_id": "resp-no-model-codex",
+                "usage": {"total_tokens": 600}
+            }
+        })
+        .to_string(),
+        json!({
+            "type": "assistant",
+            "timestamp": "2026-12-06T11:01:00+08:00",
+            "message": {
+                "id": "msg-claude-sonnet",
+                "model": "claude-3-7-sonnet",
+                "usage": {"input_tokens": 500, "output_tokens": 100}
+            }
+        })
+        .to_string(),
+        json!({
+            "id": "resp-3p-no-model",
+            "timestamp": "2026-12-06T11:02:00+08:00",
+            "source": "third_party_client",
+            "usage": {"total_tokens": 777}
+        })
+        .to_string(),
+    ]
+    .join("\n");
+
+    let res_3p = deepseek::import_usage_records(
+        &store,
+        &third_party_log,
+        deepseek::SOURCE_THIRD_PARTY_CLIENT,
+    )?;
+    assert_eq!(res_3p.imported, 0);
+    assert_eq!(res_3p.skipped_other_platform, 1);
+    assert_eq!(res_3p.unverifiable, 2);
+    assert_eq!(res_3p.total_tokens_imported, 0);
+
+    // DeepSeek total stays strictly 900.
+    let stats_after = history::dashboard_stats_with_tz(&store, Some("deepseek"), today, &tz)?;
+    assert_eq!(stats_after.tokens_total, Some(900));
+    assert_eq!(stats_after.steps_total, 1);
+    Ok(())
+}
+
+#[test]
+fn deepseek_streaming_intermediate_then_final_across_files_and_legacy_upgrade() -> anyhow::Result<()> {
+    use chrono::{FixedOffset, NaiveDate};
+
+    let tz = FixedOffset::east_opt(8 * 3600).unwrap();
+    let today = NaiveDate::from_ymd_opt(2026, 12, 6).unwrap();
+    let dir = tempdir()?;
+    let db_path = dir.path().join("streaming_upgrade.sqlite");
+    let store = Store::open(&db_path)?;
+    store.settings(false, || vec![agent("deepseek", "installed")])?;
+    store.select(vec!["deepseek".into()])?;
+
+    // Part A: File 1 imports in-progress streaming chunk (350 tokens, finish_reason: null).
+    // Verified totals MUST remain empty (do not count intermediate chunk as verified!).
+    let file1_in_progress = json!({
+        "id": "chatcmpl-stream-split-1",
+        "object": "chat.completion.chunk",
+        "model": "deepseek-chat",
+        "timestamp": "2026-12-06T10:00:00+08:00",
+        "choices": [{"index": 0, "delta": {"content": "partial"}, "finish_reason": null}],
+        "usage": {"prompt_tokens": 300, "completion_tokens": 50, "total_tokens": 350}
+    })
+    .to_string();
+    let imp1 = deepseek::import_usage_records(
+        &store,
+        &file1_in_progress,
+        deepseek::SOURCE_OPEN_PLATFORM_API,
+    )?;
+    assert_eq!(imp1.imported, 0);
+    assert_eq!(imp1.in_progress, 1);
+    assert_eq!(imp1.total_tokens_imported, 0);
+    let stats_mid = history::dashboard_stats_with_tz(&store, Some("deepseek"), today, &tz)?;
+    assert_eq!(stats_mid.tokens_1d, None);
+    assert_eq!(stats_mid.tokens_total, None);
+    assert_eq!(stats_mid.incomplete_steps_total, 1);
+
+    // File 2 imports the final chunk for the SAME response_id (500 tokens, choices: []).
+    let file2_final = json!({
+        "id": "chatcmpl-stream-split-1",
+        "object": "chat.completion.chunk",
+        "model": "deepseek-chat",
+        "timestamp": "2026-12-06T10:00:02+08:00",
+        "choices": [],
+        "usage": {"prompt_tokens": 300, "completion_tokens": 200, "total_tokens": 500}
+    })
+    .to_string();
+    let imp2 =
+        deepseek::import_usage_records(&store, &file2_final, deepseek::SOURCE_OPEN_PLATFORM_API)?;
+    assert_eq!(imp2.updated, 1);
+    assert_eq!(imp2.imported, 0);
+    assert_eq!(imp2.duplicates, 0);
+    assert_eq!(imp2.total_tokens_imported, 500);
+
+    // Re-importing File 2 again (duplicate) AND re-importing stale File 1 (350) must NEVER duplicate or downgrade.
+    let imp3 =
+        deepseek::import_usage_records(&store, &file2_final, deepseek::SOURCE_OPEN_PLATFORM_API)?;
+    assert_eq!(imp3.duplicates, 1);
+    assert_eq!(imp3.updated, 0);
+    let imp_stale = deepseek::import_usage_records(
+        &store,
+        &file1_in_progress,
+        deepseek::SOURCE_OPEN_PLATFORM_API,
+    )?;
+    assert_eq!(imp_stale.duplicates, 1);
+
+    // Reopen DB (restart): strictly 1 row for this response, verified total = 500!
+    let reopened = Store::open(&db_path)?;
+    let row_cnt: i64 = reopened.connect()?.query_row(
+        "SELECT COUNT(*) FROM usage WHERE provider='deepseek' AND response='chatcmpl-stream-split-1'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(row_cnt, 1);
+    let stats_final = history::dashboard_stats_with_tz(&reopened, Some("deepseek"), today, &tz)?;
+    assert_eq!(stats_final.tokens_1d, Some(500));
+    assert_eq!(stats_final.tokens_total, Some(500));
+    assert_eq!(stats_final.steps_total, 1);
+    assert_eq!(stats_final.incomplete_steps_total, 0);
+
+    // Part B: Legacy DB row previously imported by older version as complete=1 with intermediate 350 tokens.
+    // Re-importing the final 500-token record must correct the existing row in place to 500!
+    let ts_legacy =
+        chrono::DateTime::parse_from_rfc3339("2026-12-06T12:00:00+08:00")?.timestamp();
+    reopened.connect()?.execute(
+        "INSERT INTO usage(provider,session,response,at,tokens,at_ns,complete,legacy,source_label)
+         VALUES('deepseek','open_platform_api','chatcmpl-legacy-350',?1,350,?2,1,0,'open_platform_api')",
+        rusqlite::params![ts_legacy, ts_legacy * 1_000_000_000],
+    )?;
+
+    let legacy_final = json!({
+        "id": "chatcmpl-legacy-350",
+        "model": "deepseek-chat",
+        "timestamp": "2026-12-06T12:00:02+08:00",
+        "usage": {"prompt_tokens": 300, "completion_tokens": 200, "total_tokens": 500}
+    })
+    .to_string();
+    let imp_legacy = deepseek::import_usage_records(
+        &reopened,
+        &legacy_final,
+        deepseek::SOURCE_OPEN_PLATFORM_API,
+    )?;
+    assert_eq!(imp_legacy.updated, 1);
+    assert_eq!(imp_legacy.total_tokens_imported, 150);
+
+    let legacy_row_cnt: i64 = reopened.connect()?.query_row(
+        "SELECT COUNT(*) FROM usage WHERE provider='deepseek' AND response='chatcmpl-legacy-350'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(legacy_row_cnt, 1);
+    let stats_both = history::dashboard_stats_with_tz(&reopened, Some("deepseek"), today, &tz)?;
+    assert_eq!(stats_both.tokens_total, Some(1000));
+    assert_eq!(stats_both.steps_total, 2);
+    Ok(())
+}
+
+#[test]
+fn deepseek_production_balance_url_is_locked_to_official_endpoint() -> anyhow::Result<()> {
+    assert_eq!(
+        deepseek::DEFAULT_BALANCE_URL,
+        "https://api.deepseek.com/user/balance"
+    );
+    let tauri_main = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../src-tauri/src/main.rs");
+    let src = fs::read_to_string(&tauri_main)?;
+    assert!(
+        !src.contains("AGENT_USE_DEEPSEEK_BALANCE_URL"),
+        "Production binary must NOT allow overriding the DeepSeek balance endpoint via env var"
+    );
+    assert!(
+        src.contains("refresh_official_balance_with_store"),
+        "Production binary must call refresh_official_balance_with_store locked to official URL"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn deepseek_key_replace_and_remove_concurrency_with_delayed_responses() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+
+    let dir = tempdir()?;
+    let mock_curl = dir.path().join("mock-curl-delayed");
+    // Virtual keys only! Account A sleeps 0.45s and returns is_available=false with real total_balance=12.34;
+    // Account B responds quickly (0.02s) with 88.88.
+    fs::write(
+        &mock_curl,
+        r#"#!/usr/bin/env python3
+import json, sys, time
+cfg = sys.stdin.read()
+if "sk-virtual-acct-a" in cfg:
+    time.sleep(0.45)
+    body = json.dumps({
+        "is_available": False,
+        "balance_infos": [{
+            "currency": "CNY",
+            "total_balance": "12.34",
+            "granted_balance": "2.34",
+            "topped_up_balance": "10.00"
+        }]
+    })
+    sys.stdout.write(body + "\n200")
+elif "sk-virtual-acct-b" in cfg:
+    time.sleep(0.02)
+    body = json.dumps({
+        "is_available": True,
+        "balance_infos": [{
+            "currency": "CNY",
+            "total_balance": "88.88",
+            "granted_balance": "8.88",
+            "topped_up_balance": "80.00"
+        }]
+    })
+    sys.stdout.write(body + "\n200")
+else:
+    sys.stdout.write('{"error":"unknown"}\n401')
+"#,
+    )?;
+    fs::set_permissions(&mock_curl, fs::Permissions::from_mode(0o700))?;
+
+    let db_path = dir.path().join("concurrency.sqlite");
+    let store = Arc::new(Store::open(&db_path)?);
+    store.settings(false, || vec![agent("deepseek", "installed")])?;
+    store.select(vec!["deepseek".into()])?;
+
+    let key_store = Arc::new(deepseek::MemoryKeyStore::with_key(None));
+    deepseek::set_api_key_with_store(&store, key_store.as_ref(), "sk-virtual-acct-a")?;
+
+    // First verify single non-stale Account A query preserves actual 12.34 even when is_available == false!
+    let solo_a = deepseek::refresh_balance_with_curl_bin(
+        &store,
+        key_store.as_ref(),
+        None,
+        &mock_curl,
+        deepseek::DEFAULT_BALANCE_URL,
+        Duration::from_secs(5),
+    )
+    .await?;
+    assert!(solo_a.fresh && !solo_a.stale);
+    let qa = solo_a.quota.unwrap();
+    assert_eq!(qa.balance_available, Some(false));
+    assert_eq!(qa.balances[0].total_balance, "12.34");
+    assert_eq!(qa.balances[0].topped_up_balance, "10.00");
+    assert_eq!(qa.balances[0].granted_balance, "2.34");
+
+    // Scenario A: Account A refresh is in flight (450ms); switch to Account B after 60ms and refresh B immediately!
+    let store_a = Arc::clone(&store);
+    let ks_a = Arc::clone(&key_store);
+    let curl_a = mock_curl.clone();
+    let task_a = tokio::spawn(async move {
+        deepseek::refresh_balance_with_curl_bin(
+            &store_a,
+            ks_a.as_ref(),
+            None,
+            &curl_a,
+            deepseek::DEFAULT_BALANCE_URL,
+            Duration::from_secs(5),
+        )
+        .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let gen_before = store.quota_generation("deepseek")?;
+    deepseek::set_api_key_with_store(&store, key_store.as_ref(), "sk-virtual-acct-b")?;
+    let gen_after = store.quota_generation("deepseek")?;
+    assert_ne!(
+        gen_before, gen_after,
+        "replacing API key must bump generation so Account B can refresh immediately"
+    );
+
+    let res_b = deepseek::refresh_balance_with_curl_bin(
+        &store,
+        key_store.as_ref(),
+        None,
+        &mock_curl,
+        deepseek::DEFAULT_BALANCE_URL,
+        Duration::from_secs(5),
+    )
+    .await?;
+    assert!(res_b.fresh && !res_b.stale);
+    assert_eq!(res_b.quota.as_ref().unwrap().balances[0].total_balance, "88.88");
+
+    // Now await delayed Account A completion: MUST be marked stale and MUST NOT overwrite Account B in cache!
+    let res_a_late = task_a.await??;
+    assert!(res_a_late.stale, "late Account A response must be marked stale");
+    assert!(!res_a_late.fresh);
+    assert!(res_a_late.quota.is_none());
+    assert!(res_a_late.error.is_none());
+
+    // Reopen DB (app restart): ONLY Account B's 88.88 is persisted!
+    let reopened_b = Store::open(&db_path)?;
+    let cached_b = deepseek::cached_balance_for_current_key(&reopened_b, key_store.as_ref(), None)?
+        .expect("Account B balance must remain intact after late Account A finishes");
+    assert_eq!(cached_b.balances[0].total_balance, "88.88");
+
+    // Scenario B: Account A refresh is in flight; user REMOVES API key before A finishes.
+    deepseek::set_api_key_with_store(&store, key_store.as_ref(), "sk-virtual-acct-a")?;
+    let store_a2 = Arc::clone(&store);
+    let ks_a2 = Arc::clone(&key_store);
+    let curl_a2 = mock_curl.clone();
+    let task_a2 = tokio::spawn(async move {
+        deepseek::refresh_balance_with_curl_bin(
+            &store_a2,
+            ks_a2.as_ref(),
+            None,
+            &curl_a2,
+            deepseek::DEFAULT_BALANCE_URL,
+            Duration::from_secs(5),
+        )
+        .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    deepseek::remove_api_key_with_store(&store, key_store.as_ref())?;
+    assert!(store.cached_quota_for("deepseek", None)?.is_none());
+
+    // Await delayed Account A completion: MUST be discarded and MUST NOT restore cleared balance!
+    let res_a2_late = task_a2.await??;
+    assert!(res_a2_late.stale);
+    assert!(res_a2_late.quota.is_none());
+    assert!(!res_a2_late.fresh);
+
+    // Reopen DB (app restart): cache stays completely empty!
+    let reopened_removed = Store::open(&db_path)?;
+    assert!(
+        reopened_removed.cached_quota_for("deepseek", None)?.is_none(),
+        "late response after key removal must NEVER restore cleared balance"
+    );
+    assert!(
+        reopened_removed.list_quota_snapshots("deepseek")?.is_empty(),
+        "quota_snapshots must remain empty after restart"
+    );
 
     Ok(())
 }

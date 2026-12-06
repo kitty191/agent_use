@@ -73,9 +73,12 @@ type DeepSeekStatus = {
 };
 type DeepSeekImportResult = {
   imported: number;
+  updated: number;
+  in_progress: number;
   duplicates: number;
   cross_client_overlaps: number;
-  skipped_unverified: number;
+  skipped_other_platform: number;
+  unverifiable: number;
   total_tokens_imported: number;
 };
 type DeepSeekMutationResponse = {
@@ -106,6 +109,7 @@ type QuotaRefreshResult = {
   message: string | null;
   error?: string | null;
   retry_after_secs?: number | null;
+  stale?: boolean;
 };
 type BridgeInfo = {
   script_path: string;
@@ -258,6 +262,8 @@ function formatCurrencyAmount(currency: string, rawAmount: string): string {
 
 function describeDeepSeekBalance(q: Quota | null) {
   const balances = q?.balances ?? [];
+  const apiAvailable =
+    typeof q?.balance_available === "boolean" ? q.balance_available : null;
   if (balances.length > 0) {
     const formattedTotals = balances.map((b) =>
       formatCurrencyAmount(b.currency, b.total_balance),
@@ -266,19 +272,20 @@ function describeDeepSeekBalance(q: Quota | null) {
       const n = Number(b.total_balance);
       return Number.isFinite(n) && n === 0;
     });
-    const unavailable = q?.balance_available === false || allZero;
     return {
       hasBalance: true,
-      allZero: unavailable,
+      allZero,
+      apiAvailable,
       balances,
       formattedTotals,
       compactJoined: formattedTotals.join(" / "),
-      tone: (unavailable ? "warn" : "healthy") as QuotaTone,
+      tone: (allZero || apiAvailable === false ? "warn" : "healthy") as QuotaTone,
     };
   }
   return {
     hasBalance: false,
     allZero: false,
+    apiAvailable,
     balances: [] as BalanceInfo[],
     formattedTotals: [] as string[],
     compactJoined: "余额待读取",
@@ -1742,6 +1749,7 @@ function App() {
           id,
         });
         if (
+          res.stale ||
           !enabledSetRef.current.has(id) ||
           (providerEpochRef.current[id] ?? 0) !== reqEpoch
         ) {
@@ -1860,20 +1868,25 @@ function App() {
           ) {
             return;
           }
-          setQuotaMap((prev) => ({
-            ...prev,
-            [agent.id]: {
-              quota: cached,
-              fresh: false,
-              busy: prev[agent.id]?.busy ?? false,
-              err: prev[agent.id]?.err ?? "",
-              note: prev[agent.id]?.note ?? "",
-              retryAt:
-                quotaRetryAtRef.current[agent.id] ??
-                prev[agent.id]?.retryAt ??
-                0,
-            },
-          }));
+          setQuotaMap((prev) => {
+            const existing = prev[agent.id];
+            // Never clobber an already-loaded/fresh response from a concurrent key-switch refresh with null.
+            if (cached == null && existing?.quota != null) {
+              return prev;
+            }
+            return {
+              ...prev,
+              [agent.id]: {
+                quota: cached ?? existing?.quota ?? null,
+                fresh: existing?.fresh ?? false,
+                busy: existing?.busy ?? false,
+                err: existing?.err ?? "",
+                note: existing?.note ?? "",
+                retryAt:
+                  quotaRetryAtRef.current[agent.id] ?? existing?.retryAt ?? 0,
+              },
+            };
+          });
         })
         .catch(() => {})
         .finally(() => {
@@ -2172,17 +2185,31 @@ function App() {
           applySettingsState(res.settings);
         }
         const r = res.result;
-        const parts = [
-          `新导入 ${r.imported} 条（+${r.total_tokens_imported.toLocaleString()} Tokens）`,
-        ];
+        const parts: string[] = [];
+        if (r.imported > 0 || r.updated === 0) {
+          parts.push(
+            `新导入 ${r.imported} 条（+${r.total_tokens_imported.toLocaleString()} Tokens）`,
+          );
+        } else if (r.total_tokens_imported > 0) {
+          parts.push(`核验增量 +${r.total_tokens_imported.toLocaleString()} Tokens`);
+        }
+        if (r.updated > 0) parts.push(`修正流式最终用量 ${r.updated} 条`);
+        if (r.in_progress > 0)
+          parts.push(`流式进行中 ${r.in_progress} 条（未计入已核验）`);
         if (r.duplicates > 0) parts.push(`跳过重复 ${r.duplicates} 条`);
+        if (r.skipped_other_platform > 0)
+          parts.push(`跳过其他平台 ${r.skipped_other_platform} 条`);
+        if (r.unverifiable > 0) parts.push(`无法核验 ${r.unverifiable} 条`);
         if (r.cross_client_overlaps > 0)
           parts.push(`跨客户端重叠 ${r.cross_client_overlaps} 条（总览自动去重）`);
-        if (r.skipped_unverified > 0)
-          parts.push(`忽略缺少核验字段 ${r.skipped_unverified} 条`);
+        const nothingUsable =
+          r.imported === 0 &&
+          r.updated === 0 &&
+          r.duplicates === 0 &&
+          r.in_progress === 0;
         setDsFeedback({
           text: `导入完成：${parts.join("，")}。`,
-          isError: r.imported === 0 && r.duplicates === 0,
+          isError: nothingUsable,
         });
         await pollUsageAll();
         void fetchDashboardStats("overview");
@@ -2336,14 +2363,26 @@ function App() {
         ? quotaMap[pillTargetAgent.id]?.quota
         : null;
     if (pillTargetAgent.id === "deepseek") {
+      const qs =
+        enabledSet.has("deepseek") && pillTargetAgent.status !== "history"
+          ? quotaMap.deepseek
+          : undefined;
       const dsBal = describeDeepSeekBalance(q ?? null);
+      if (dsBal.hasBalance && q && qs?.err) {
+        return {
+          tone: "warn" as QuotaTone,
+          label: "DeepSeek",
+          value: `上次金额 ${dsBal.compactJoined}`,
+          sub: `上次 ${formatDateTime(q.checked_at)}`,
+        };
+      }
       return {
         tone: dsBal.tone,
         label: "DeepSeek",
         value: dsBal.hasBalance
           ? `剩余金额 ${dsBal.compactJoined}`
           : "余额待读取",
-        sub: "",
+        sub: dsBal.apiAvailable === false ? "API 不可调用" : "",
       };
     }
     if (q && q.windows.length > 0) {
@@ -3016,10 +3055,10 @@ function App() {
                     <summary>如何获取可核验的 DeepSeek 用量文件？</summary>
                     <div className="bridge-box">
                       <p className="bridge-note">
-                        本机未检测到自动落盘官方 <code>usage</code> 的 DeepSeek 客户端日志。可将开放平台 API（Chat Completions / Responses / Anthropic 兼容接口）响应、代理抓包或第三方客户端导出的 JSON / JSONL / SSE 保存后在此导入。每条记录需包含 <code>id</code>（或 <code>response_id</code>）、<code>created</code>（或 RFC3339 <code>timestamp</code>）与官方 <code>usage</code> 字段；流式输出自动只记最终用量。
+                        本机未检测到自动落盘官方 <code>usage</code> 的 DeepSeek 客户端日志。可将开放平台 API（Chat Completions / Responses / Anthropic 兼容接口）响应、代理抓包或第三方客户端导出的 JSON / JSONL / SSE 保存后在此导入。每条记录需包含 <code>model</code>（或 DeepSeek 来源归属）、<code>id</code>（或 <code>response_id</code>）、<code>created</code>（或 RFC3339 <code>timestamp</code>）与官方 <code>usage</code> 字段；非 DeepSeek 模型会自动跳过，缺少归属证据的第三方混合记录将标记为「无法核验」，流式响应只把最终用量计入已核验统计。
                       </p>
                       <pre className="bridge-pre">
-                        {`{"id":"chatcmpl-demo-1","created":1765000000,"source":"open_platform_api","usage":{"prompt_tokens":1000,"prompt_cache_hit_tokens":800,"prompt_cache_miss_tokens":200,"completion_tokens":200,"total_tokens":1200}}`}
+                        {`{"id":"chatcmpl-demo-1","model":"deepseek-chat","created":1765000000,"source":"open_platform_api","usage":{"prompt_tokens":1000,"prompt_cache_hit_tokens":800,"prompt_cache_miss_tokens":200,"completion_tokens":200,"total_tokens":1200}}`}
                       </pre>
                     </div>
                   </details>
@@ -3262,6 +3301,9 @@ function App() {
                                 const dsBal = isDeepSeek
                                   ? describeDeepSeekBalance(q)
                                   : null;
+                                const dsRefreshFailed = Boolean(
+                                  isDeepSeek && qs?.err && dsBal?.hasBalance && q,
+                                );
                                 return (
                                   <button
                                     type="button"
@@ -3279,6 +3321,12 @@ function App() {
                                             已停用
                                           </span>
                                         )}
+                                        {isDeepSeek &&
+                                          dsBal?.apiAvailable === false && (
+                                            <span className="tag-pill tag-warn">
+                                              API 不可调用
+                                            </span>
+                                          )}
                                         {inCooldown && qs && (
                                           <span className="tag-pill tag-warn">
                                             冷却至{" "}
@@ -3290,7 +3338,14 @@ function App() {
                                       </span>
                                       <span className="overview-prov-right">
                                         {isDeepSeek && dsBal ? (
-                                          dsBal.hasBalance ? (
+                                          dsRefreshFailed ? (
+                                            <>
+                                              <small>上次金额</small>
+                                              <b className="tone-text-warn">
+                                                {dsBal.compactJoined}
+                                              </b>
+                                            </>
+                                          ) : dsBal.hasBalance ? (
                                             <>
                                               <small>剩余金额</small>
                                               <b
@@ -3334,6 +3389,11 @@ function App() {
                                         )}
                                       </span>
                                     </div>
+                                    {dsRefreshFailed && q && (
+                                      <div className="overview-prov-meta">
+                                        上次成功时间 {formatDateTime(q.checked_at)}
+                                      </div>
+                                    )}
                                     {!isDeepSeek && desc && desc.hasProgressBar && (
                                       <div className="mini-progress-track">
                                         <div
@@ -3564,13 +3624,15 @@ function App() {
                               {isDeepSeek
                                 ? activeQuotaState?.busy
                                   ? "查询中…"
-                                  : dsBal?.hasBalance
-                                    ? dsBal.allZero
-                                      ? "余额为零"
-                                      : "余额可用"
-                                    : deepseekStatus && !deepseekStatus.configured
-                                      ? "未配置 API Key"
-                                      : "余额待读取"
+                                  : dsBal?.apiAvailable === false
+                                    ? "API 不可调用"
+                                    : dsBal?.apiAvailable === true
+                                      ? "API 可调用"
+                                      : dsBal?.hasBalance
+                                        ? "余额已读取"
+                                        : deepseekStatus && !deepseekStatus.configured
+                                          ? "未配置 API Key"
+                                          : "余额待读取"
                                 : activeWin?.reset != null
                                   ? formatResetShort(activeWin.reset - now)
                                   : activeQuotaState?.busy
@@ -3595,6 +3657,9 @@ function App() {
                                 {dsBal.balances.map((b) => {
                                   const isZero =
                                     Number(b.total_balance) === 0;
+                                  const mainLabel = activeQuotaState?.err
+                                    ? "上次金额"
+                                    : "剩余金额";
                                   return (
                                     <div
                                       className="ds-balance-item"
@@ -3603,7 +3668,7 @@ function App() {
                                     >
                                       <div className="ds-balance-main">
                                         <span className="ds-balance-label">
-                                          剩余金额
+                                          {mainLabel}
                                         </span>
                                         <strong
                                           className={
@@ -3644,6 +3709,9 @@ function App() {
                                 })}
                                 <span className="ds-balance-caption">
                                   总可用余额已包含充值余额与赠金余额
+                                  {dsBal.apiAvailable === false
+                                    ? " · 当前接口返回不可调用（is_available = false）"
+                                    : ""}
                                 </span>
                               </div>
                             ) : (
@@ -3651,11 +3719,7 @@ function App() {
                                 className="quota-placeholder-box"
                                 data-deepseek-balance-empty="true"
                               >
-                                <strong>
-                                  {q?.balance_available === false
-                                    ? "余额为零"
-                                    : "余额待读取"}
-                                </strong>
+                                <strong>余额待读取</strong>
                                 <p className="quota-placeholder-copy">
                                   {activeQuotaState?.err
                                     ? activeQuotaState.err
