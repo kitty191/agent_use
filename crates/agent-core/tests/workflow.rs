@@ -4795,8 +4795,8 @@ async fn live_real_agy_cli_connectivity() -> anyhow::Result<()> {
     };
 
     let agy = if let Some(raw) = std::env::var_os("AGENT_USE_AGY_BIN")
-        .or_else(|| std::env::var_os("AGY_BIN"))
         .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("AGY_BIN").filter(|v| !v.is_empty()))
     {
         let p = std::path::PathBuf::from(raw);
         anyhow::ensure!(

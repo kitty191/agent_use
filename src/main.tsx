@@ -1170,7 +1170,6 @@ function App() {
   const [pending, setPending] = useState<PendingAction>("idle");
   const [error, setError] = useState("");
   const [newIds, setNewIds] = useState<string[]>([]);
-  const [enablingId, setEnablingId] = useState<string | null>(null);
   const [historyProvider, setHistoryProvider] = useState<string | null>(null);
 
   // Live collector maps (kept alive across tab switches & compact mode!)
@@ -1244,11 +1243,9 @@ function App() {
 
     if (disabledAgents.length > 0) {
       const disabledIds = new Set(disabledAgents.map((a) => a.id));
-      const nonHistoryDisabledIds = new Set(
-        disabledAgents
-          .filter((a) => a.status !== "data" && a.status !== "history")
-          .map((a) => a.id),
-      );
+      for (const id of disabledIds) {
+        statsReqSeqRef.current[id] = (statsReqSeqRef.current[id] ?? 0) + 1;
+      }
       setQuotaMap((prev) => {
         let changed = false;
         const copy = { ...prev };
@@ -1293,33 +1290,28 @@ function App() {
         }
         return changed ? copy : prev;
       });
-      if (nonHistoryDisabledIds.size > 0) {
-        for (const id of nonHistoryDisabledIds) {
-          statsReqSeqRef.current[id] = (statsReqSeqRef.current[id] ?? 0) + 1;
+      setUsageMap((prev) => {
+        let changed = false;
+        const copy = { ...prev };
+        for (const id of disabledIds) {
+          if (id in copy) {
+            delete copy[id];
+            changed = true;
+          }
         }
-        setUsageMap((prev) => {
-          let changed = false;
-          const copy = { ...prev };
-          for (const id of nonHistoryDisabledIds) {
-            if (id in copy) {
-              delete copy[id];
-              changed = true;
-            }
+        return changed ? copy : prev;
+      });
+      setStatsByKey((prev) => {
+        let changed = false;
+        const copy = { ...prev };
+        for (const id of disabledIds) {
+          if (id in copy) {
+            delete copy[id];
+            changed = true;
           }
-          return changed ? copy : prev;
-        });
-        setStatsByKey((prev) => {
-          let changed = false;
-          const copy = { ...prev };
-          for (const id of nonHistoryDisabledIds) {
-            if (id in copy) {
-              delete copy[id];
-              changed = true;
-            }
-          }
-          return changed ? copy : prev;
-        });
-      }
+        }
+        return changed ? copy : prev;
+      });
     }
     setSettings(next);
   }, []);
@@ -1383,77 +1375,81 @@ function App() {
     [settings, found],
   );
 
+  // Shared homepage platform list: ONLY saved enabled platforms, in priority order.
+  // Settings page continues using `found` to display all discovered platforms.
   const orderedTabs = useMemo(() => {
-    return [...found].sort((a, b) => {
+    return [...chosen].sort((a, b) => {
       const rank = (x: Agent) => {
-        const en = enabledSet.has(x.id);
-        if (en && x.status === "installed" && supportsQuota(x.id)) return 0;
-        if (en && x.status === "installed") return 1;
-        if (en) return 2;
-        if (x.status === "installed") return 3;
-        if (x.status === "data") return 4;
-        return 5;
+        if (x.status === "installed" && supportsQuota(x.id)) return 0;
+        if (x.status === "installed") return 1;
+        return 2;
       };
       return rank(a) - rank(b);
     });
-  }, [found, enabledSet]);
+  }, [chosen]);
 
-  // Default to the first enabled installed platform on launch.
+  // Default to the first enabled platform on launch (or overview if none enabled).
   useEffect(() => {
     if (!settings?.confirmed || hasInitializedTab) return;
-    const firstEnabled = orderedTabs.find((a) =>
-      settings.enabled.includes(a.id),
-    );
-    if (firstEnabled) {
-      setActiveTab(firstEnabled.id);
+    if (orderedTabs.length > 0) {
+      setActiveTab(orderedTabs[0].id);
     } else {
       setActiveTab("overview");
     }
     setHasInitializedTab(true);
   }, [settings, orderedTabs, hasInitializedTab]);
 
-  // Keep activeTab valid if an agent disappears after rescan.
+  // Keep activeTab valid whenever enabled tabs change (save, rescan, or restart).
   useEffect(() => {
+    if (!settings?.confirmed) return;
     if (
       activeTab !== "overview" &&
-      orderedTabs.length > 0 &&
       !orderedTabs.some((a) => a.id === activeTab)
     ) {
       setActiveTab("overview");
     }
-  }, [activeTab, orderedTabs]);
+  }, [settings, activeTab, orderedTabs]);
 
   const enabledKey = (settings?.enabled ?? []).join(",");
   const confirmed = settings?.confirmed ?? false;
 
-  // Poll local usage for all enabled/history-backed platforms with epoch guard.
+  // Poll local usage only for enabled platforms with epoch guard.
   const pollUsageAll = useCallback(async () => {
     if (!settings?.confirmed) return;
-    const targets = found.filter((a) => supportsLocalUsage(a.id));
+    const targets = chosen.filter((a) => supportsLocalUsage(a.id));
 
     await Promise.all(
       targets.map(async (agent) => {
         const isEnabled = enabledSetRef.current.has(agent.id);
         const isDbHistory = agent.status === "history";
-        const hasSavedHistory = agent.status === "data" || isDbHistory;
         const reqEpoch = providerEpochRef.current[agent.id] ?? 0;
 
-        if (!isEnabled || isDbHistory) {
-          if (hasSavedHistory) {
-            try {
-              const u = await invoke<Usage>("saved_usage", { id: agent.id });
-              if ((providerEpochRef.current[agent.id] ?? 0) !== reqEpoch) return;
-              setUsageMap((prev) => ({ ...prev, [agent.id]: u }));
-              setUsageErrMap((prev) => {
-                if (!prev[agent.id]) return prev;
-                const next = { ...prev };
-                delete next[agent.id];
-                return next;
-              });
-            } catch (e) {
-              if ((providerEpochRef.current[agent.id] ?? 0) !== reqEpoch) return;
-              setUsageErrMap((prev) => ({ ...prev, [agent.id]: String(e) }));
+        if (!isEnabled) return;
+
+        if (isDbHistory) {
+          try {
+            const u = await invoke<Usage>("saved_usage", { id: agent.id });
+            if (
+              !enabledSetRef.current.has(agent.id) ||
+              (providerEpochRef.current[agent.id] ?? 0) !== reqEpoch
+            ) {
+              return;
             }
+            setUsageMap((prev) => ({ ...prev, [agent.id]: u }));
+            setUsageErrMap((prev) => {
+              if (!prev[agent.id]) return prev;
+              const next = { ...prev };
+              delete next[agent.id];
+              return next;
+            });
+          } catch (e) {
+            if (
+              !enabledSetRef.current.has(agent.id) ||
+              (providerEpochRef.current[agent.id] ?? 0) !== reqEpoch
+            ) {
+              return;
+            }
+            setUsageErrMap((prev) => ({ ...prev, [agent.id]: String(e) }));
           }
           return;
         }
@@ -1494,7 +1490,7 @@ function App() {
         }
       }),
     );
-  }, [settings, found]);
+  }, [settings, chosen]);
 
   useEffect(() => {
     if (!confirmed) return;
@@ -1728,14 +1724,8 @@ function App() {
   const fetchDashboardStats = useCallback(
     async (tabKey: string) => {
       if (!confirmed) return;
-      if (tabKey !== "overview") {
-        const agent = found.find((a) => a.id === tabKey);
-        const isDisabledNonHistory =
-          agent != null &&
-          !enabledSetRef.current.has(tabKey) &&
-          agent.status !== "data" &&
-          agent.status !== "history";
-        if (isDisabledNonHistory) return;
+      if (tabKey !== "overview" && !enabledSetRef.current.has(tabKey)) {
+        return;
       }
       const seq = (statsReqSeqRef.current[tabKey] ?? 0) + 1;
       statsReqSeqRef.current[tabKey] = seq;
@@ -1772,7 +1762,7 @@ function App() {
         }));
       }
     },
-    [confirmed, found],
+    [confirmed],
   );
 
   useEffect(() => {
@@ -1848,30 +1838,16 @@ function App() {
     try {
       const next = await invoke<Settings>("save_selection", { ids: draft });
       applySettingsState(next);
+      setDraft(next.enabled);
+      setActiveTab((prev) =>
+        prev === "overview" || next.enabled.includes(prev) ? prev : "overview",
+      );
       setPageView("dashboard");
       setNewIds([]);
     } catch (e) {
       setError(String(e));
     } finally {
       setPending("idle");
-    }
-  }
-
-  async function enableProvider(id: string) {
-    if (!settings) return;
-    setEnablingId(id);
-    setError("");
-    try {
-      const nextIds = settings.enabled.includes(id)
-        ? settings.enabled
-        : [...settings.enabled, id];
-      const next = await invoke<Settings>("save_selection", { ids: nextIds });
-      applySettingsState(next);
-      setDraft(next.enabled);
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setEnablingId(null);
     }
   }
 
@@ -1979,22 +1955,22 @@ function App() {
     );
   }, [activeTab, activeStats, chosen, usageMap]);
 
-  // Mini pill ONLY targets enabled agents so disabled agents never leak into the mini pill.
+  // Mini pill ONLY targets enabled agents in the same priority order as homepage tabs.
   const pillTargetAgent = useMemo(() => {
     if (activeTab !== "overview") {
-      const foundTab = chosen.find((a) => a.id === activeTab);
+      const foundTab = orderedTabs.find((a) => a.id === activeTab);
       if (foundTab) return foundTab;
     }
     return (
-      chosen.find(
+      orderedTabs.find(
         (a) =>
           a.status !== "history" &&
           (quotaMap[a.id]?.quota?.windows?.length ?? 0) > 0,
       ) ??
-      chosen[0] ??
+      orderedTabs[0] ??
       null
     );
-  }, [activeTab, chosen, quotaMap]);
+  }, [activeTab, orderedTabs, quotaMap]);
 
   const pillSummary = useMemo(() => {
     if (!pillTargetAgent) {
@@ -2240,14 +2216,15 @@ function App() {
           </div>
         </header>
 
-        {/* Row 2: Overview + Platform Selector Pills */}
-        {pageView === "dashboard" && settings?.confirmed && (
+        {/* Row 2: Overview + Enabled Platform Selector Pills */}
+        {pageView === "dashboard" && settings?.confirmed && found.length > 0 && (
           <nav className="provider-strip" aria-label="平台切换">
             <button
               type="button"
               className={
                 activeTab === "overview" ? "tab-pill active" : "tab-pill"
               }
+              aria-current={activeTab === "overview" ? "page" : undefined}
               onClick={() => setActiveTab("overview")}
             >
               <OverviewBarsIcon />
@@ -2257,7 +2234,6 @@ function App() {
             <div className="provider-pills-group">
               {orderedTabs.map((agent) => {
                 const isSelected = activeTab === agent.id;
-                const isEn = enabledSet.has(agent.id);
                 return (
                   <button
                     key={agent.id}
@@ -2265,10 +2241,9 @@ function App() {
                     className={
                       isSelected
                         ? "tab-pill provider-tab active"
-                        : isEn
-                          ? "tab-pill provider-tab"
-                          : "tab-pill provider-tab dim"
+                        : "tab-pill provider-tab"
                     }
+                    aria-current={isSelected ? "page" : undefined}
                     onClick={() => setActiveTab(agent.id)}
                   >
                     <ProviderBadge id={agent.id} size="xs" />
@@ -2509,7 +2484,7 @@ function App() {
           {/* MAIN OBSIDIAN DASHBOARD VIEW */}
           {settings?.confirmed && pageView === "dashboard" && (
             <>
-              {orderedTabs.length === 0 ? (
+              {found.length === 0 ? (
                 <div className="obs-empty">
                   <p>尚未发现本机 AI Agent 平台</p>
                   <button
@@ -2520,7 +2495,7 @@ function App() {
                     重新扫描
                   </button>
                 </div>
-              ) : activeTab === "overview" ? (
+              ) : activeTab === "overview" || !activeAgent ? (
                 /* OVERVIEW TAB */
                 (() => {
                   const ov30Inc = (activeStats?.daily_30d ?? []).reduce(
@@ -2553,7 +2528,7 @@ function App() {
                           <h1>全部平台总览</h1>
                         </div>
                         <span className="tag-pill">
-                          已启用 {chosen.length} / 发现 {orderedTabs.length}
+                          已启用 {orderedTabs.length} / 发现 {found.length}
                         </span>
                       </div>
 
@@ -2565,104 +2540,119 @@ function App() {
 
                       <div className="hero-grid">
                         <div className="hero-left">
-                          <div className="overview-quota-list">
-                            {orderedTabs.map((agent) => {
-                              const isEn = enabledSet.has(agent.id);
-                              const qs =
-                                isEn && agent.status !== "history"
-                                  ? quotaMap[agent.id]
-                                  : undefined;
-                              const q = qs?.quota ?? null;
-                              const u =
-                                isEn ||
-                                agent.status === "data" ||
-                                agent.status === "history"
-                                  ? usageMap[agent.id]
-                                  : undefined;
-                              const win =
-                                q && q.windows.length > 0
-                                  ? resolveSelectedWindow(
-                                      q.windows,
-                                      selectedWindowKeyByProvider[agent.id],
-                                    )
+                          {orderedTabs.length === 0 ? (
+                            <div
+                              className="quota-placeholder-box"
+                              data-empty-enabled="true"
+                            >
+                              <strong>尚未启用监控平台</strong>
+                              <p className="quota-placeholder-copy">
+                                已发现 {found.length}{" "}
+                                个本机平台，当前均已关闭主页展示与实时采集。已有历史记录仍可在「历史明细」中查看。
+                              </p>
+                              <button
+                                type="button"
+                                className="primary-pill-btn btn-compact"
+                                onClick={() => {
+                                  setDraft(settings.enabled);
+                                  setPageView("settings");
+                                  setError("");
+                                }}
+                              >
+                                前往平台设置
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="overview-quota-list">
+                              {orderedTabs.map((agent) => {
+                                const qs =
+                                  agent.status !== "history"
+                                    ? quotaMap[agent.id]
+                                    : undefined;
+                                const q = qs?.quota ?? null;
+                                const u = usageMap[agent.id];
+                                const win =
+                                  q && q.windows.length > 0
+                                    ? resolveSelectedWindow(
+                                        q.windows,
+                                        selectedWindowKeyByProvider[agent.id],
+                                      )
+                                    : null;
+                                const desc = win
+                                  ? describeWindowValue(win)
                                   : null;
-                              const desc = win
-                                ? describeWindowValue(win)
-                                : null;
-                              const inCooldown = Boolean(
-                                qs && qs.retryAt > now * 1000,
-                              );
-                              return (
-                                <button
-                                  type="button"
-                                  key={agent.id}
-                                  className="overview-prov-row"
-                                  onClick={() => setActiveTab(agent.id)}
-                                >
-                                  <div className="overview-prov-top">
-                                    <span className="overview-prov-name">
-                                      <ProviderBadge id={agent.id} size="xs" />
-                                      <strong>{shortName(agent)}</strong>
-                                      {!isEn && (
-                                        <span className="tag-pill">未启用</span>
-                                      )}
-                                      {desc?.isDisabled && (
-                                        <span className="tag-pill tag-disabled">
-                                          已停用
-                                        </span>
-                                      )}
-                                      {inCooldown && qs && (
-                                        <span className="tag-pill tag-warn">
-                                          冷却至{" "}
-                                          {formatClockHMS(
-                                            Math.ceil(qs.retryAt / 1000),
-                                          )}
-                                        </span>
-                                      )}
-                                    </span>
-                                    <span className="overview-prov-right">
-                                      {win && desc ? (
-                                        <>
-                                          <b className={`tone-text-${desc.tone}`}>
-                                            {desc.compactValue}
-                                          </b>
+                                const inCooldown = Boolean(
+                                  qs && qs.retryAt > now * 1000,
+                                );
+                                return (
+                                  <button
+                                    type="button"
+                                    key={agent.id}
+                                    className="overview-prov-row"
+                                    onClick={() => setActiveTab(agent.id)}
+                                  >
+                                    <div className="overview-prov-top">
+                                      <span className="overview-prov-name">
+                                        <ProviderBadge id={agent.id} size="xs" />
+                                        <strong>{shortName(agent)}</strong>
+                                        {desc?.isDisabled && (
+                                          <span className="tag-pill tag-disabled">
+                                            已停用
+                                          </span>
+                                        )}
+                                        {inCooldown && qs && (
+                                          <span className="tag-pill tag-warn">
+                                            冷却至{" "}
+                                            {formatClockHMS(
+                                              Math.ceil(qs.retryAt / 1000),
+                                            )}
+                                          </span>
+                                        )}
+                                      </span>
+                                      <span className="overview-prov-right">
+                                        {win && desc ? (
+                                          <>
+                                            <b
+                                              className={`tone-text-${desc.tone}`}
+                                            >
+                                              {desc.compactValue}
+                                            </b>
+                                            <small>
+                                              {win.reset != null
+                                                ? formatResetShort(
+                                                    win.reset - now,
+                                                  )
+                                                : windowPillTitle(win)}
+                                            </small>
+                                          </>
+                                        ) : (
                                           <small>
-                                            {win.reset != null
-                                              ? formatResetShort(
-                                                  win.reset - now,
-                                                )
-                                              : windowPillTitle(win)}
+                                            今日{" "}
+                                            {
+                                              describeActivity(
+                                                u?.today ?? null,
+                                                u?.today_complete_steps ?? 0,
+                                                u?.today_incomplete_steps ?? 0,
+                                                u?.today_legacy_steps ?? 0,
+                                              ).compact
+                                            }
                                           </small>
-                                        </>
-                                      ) : isEn ? (
-                                        <small>
-                                          今日{" "}
-                                          {
-                                            describeActivity(
-                                              u?.today ?? null,
-                                              u?.today_complete_steps ?? 0,
-                                              u?.today_incomplete_steps ?? 0,
-                                              u?.today_legacy_steps ?? 0,
-                                            ).compact
-                                          }
-                                        </small>
-                                      ) : (
-                                        <small>{statusText(agent)}</small>
-                                      )}
-                                    </span>
-                                  </div>
-                                  {desc && desc.hasProgressBar && (
-                                    <div className="mini-progress-track">
-                                      <div
-                                        className={`mini-progress-fill tone-${desc.tone}`}
-                                        style={{ width: `${desc.remPct}%` }}
-                                      />
+                                        )}
+                                      </span>
                                     </div>
-                                  )}
-                                </button>
-                              );
-                            })}
-                          </div>
+                                    {desc && desc.hasProgressBar && (
+                                      <div className="mini-progress-track">
+                                        <div
+                                          className={`mini-progress-fill tone-${desc.tone}`}
+                                          style={{ width: `${desc.remPct}%` }}
+                                        />
+                                      </div>
+                                    )}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
 
                           <div className="token-kpi-row">
                             <div className="token-kpi">
@@ -2742,65 +2732,12 @@ function App() {
                     </div>
                   );
                 })()
-              ) : activeAgent ? (
-                /* SINGLE PROVIDER TAB */
+              ) : (
+                /* SINGLE ENABLED PROVIDER TAB */
                 (() => {
                   const isHistoryOnly =
                     activeAgent.status === "data" ||
                     activeAgent.status === "history";
-                  const isDisabledInstalled = !activeEnabled && !isHistoryOnly;
-
-                  // When disabled (non-history), clear & hide all active monitoring/quota data
-                  // while keeping history accessible via the history button.
-                  if (isDisabledInstalled) {
-                    return (
-                      <div
-                        className="dashboard-body"
-                        data-provider={activeAgent.id}
-                        data-disabled="true"
-                      >
-                        <div className="provider-heading-row">
-                          <div className="provider-heading">
-                            <ProviderBadge id={activeAgent.id} size="md" />
-                            <h1>{shortName(activeAgent)}</h1>
-                            <span className="tag-pill">未启用</span>
-                          </div>
-                          <div className="provider-heading-right">
-                            <button
-                              type="button"
-                              className="mini-action-btn"
-                              onClick={() => {
-                                setHistoryProvider(activeAgent.id);
-                                setPageView("history");
-                              }}
-                            >
-                              查看历史明细
-                            </button>
-                            <button
-                              type="button"
-                              className="primary-pill-btn btn-compact"
-                              disabled={enablingId === activeAgent.id}
-                              onClick={() =>
-                                void enableProvider(activeAgent.id)
-                              }
-                            >
-                              {enablingId === activeAgent.id
-                                ? "启用中…"
-                                : "启用监控"}
-                            </button>
-                          </div>
-                        </div>
-
-                        <div className="disabled-card-panel">
-                          <p className="quota-placeholder-copy">
-                            已停用 {activeAgent.name}{" "}
-                            的实时采集与额度查询，当前卡片不再展示监控快照。点击上方「启用监控」可重新恢复实时统计，或点击「查看历史明细」查看历史用量记录。
-                          </p>
-                        </div>
-                      </div>
-                    );
-                  }
-
                   const q = activeQuotaState?.quota ?? null;
                   const windows = q?.windows ?? [];
                   const activeWin = resolveSelectedWindow(
@@ -2872,21 +2809,6 @@ function App() {
                           <h1>{shortName(activeAgent)}</h1>
                         </div>
                         <div className="provider-heading-right">
-                          {!activeEnabled &&
-                            activeAgent.status !== "history" && (
-                              <button
-                                type="button"
-                                className="mini-action-btn"
-                                disabled={enablingId === activeAgent.id}
-                                onClick={() =>
-                                  void enableProvider(activeAgent.id)
-                                }
-                              >
-                                {enablingId === activeAgent.id
-                                  ? "启用中…"
-                                  : "启用离线采集"}
-                              </button>
-                            )}
                           {isHistoryOnly && (
                             <span className="tag-pill">
                               {statusText(activeAgent)}
@@ -3292,7 +3214,7 @@ function App() {
                     </div>
                   );
                 })()
-              ) : null}
+              )}
             </>
           )}
         </div>
