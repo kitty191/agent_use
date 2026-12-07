@@ -737,6 +737,7 @@ pub struct DeepSeekImportResult {
     pub cross_client_overlaps: usize,
     pub skipped_other_platform: usize,
     pub unverifiable: usize,
+    pub malformed_lines: usize,
     pub total_tokens_imported: i64,
 }
 
@@ -844,21 +845,171 @@ fn extract_usage_tokens(usage: &Value) -> Option<(i64, Option<i64>, Option<i64>,
     None
 }
 
+const MODEL_KEYS: &[&str] = &["model", "model_name", "modelName", "model_id", "modelId"];
+const PROVIDER_KEYS: &[&str] = &[
+    "provider",
+    "vendor",
+    "api_provider",
+    "apiProvider",
+    "model_provider",
+    "modelProvider",
+    "provider_id",
+    "providerId",
+];
+const ENDPOINT_KEYS: &[&str] = &[
+    "base_url",
+    "baseUrl",
+    "endpoint",
+    "url",
+    "api_base",
+    "apiBase",
+    "api_url",
+    "apiUrl",
+    "endpoint_url",
+    "endpointUrl",
+    "request_url",
+    "requestUrl",
+];
+
 fn is_deepseek_model(model: &str) -> bool {
     model.trim().to_ascii_lowercase().contains("deepseek")
 }
 
-/// Classifies an explicit provider/endpoint hint string:
+fn extract_endpoint_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let after_scheme = if let Some((scheme, rest)) = trimmed.split_once("://") {
+        if !matches!(scheme, "https" | "http") {
+            return None;
+        }
+        rest
+    } else if trimmed.contains('.') && !trimmed.contains(char::is_whitespace) {
+        trimmed.as_str()
+    } else {
+        return None;
+    };
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if authority.is_empty() {
+        return None;
+    }
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    let host = host.trim_end_matches('.');
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_string())
+    }
+}
+
+fn host_matches_domain(host: &str, domain: &str) -> bool {
+    host == domain || host.ends_with(&format!(".{domain}"))
+}
+
+fn is_official_deepseek_host(host: &str) -> bool {
+    host_matches_domain(host, "deepseek.com")
+}
+
+/// Classifies an endpoint/URL hint string by host:
+/// - `Some(true)`  -> official DeepSeek domain (`deepseek.com` or `*.deepseek.com`)
+/// - `Some(false)` -> explicit competing platform domain/host
+/// - `None`        -> neutral/custom proxy or unrecognized host
+fn classify_endpoint_hint(raw: &str) -> Option<bool> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(host) = extract_endpoint_host(trimmed) {
+        if is_official_deepseek_host(&host) {
+            return Some(true);
+        }
+        const OTHER_PLATFORM_DOMAINS: &[&str] = &[
+            "openai.com",
+            "anthropic.com",
+            "googleapis.com",
+            "dashscope.aliyuncs.com",
+            "dashscope-intl.aliyuncs.com",
+            "moonshot.cn",
+            "moonshot.ai",
+            "bigmodel.cn",
+            "baichuan-ai.com",
+            "minimax.chat",
+            "minimaxi.com",
+            "mistral.ai",
+            "cohere.ai",
+            "cohere.com",
+            "x.ai",
+            "perplexity.ai",
+            "groq.com",
+        ];
+        if OTHER_PLATFORM_DOMAINS
+            .iter()
+            .any(|d| host_matches_domain(&host, d))
+        {
+            return Some(false);
+        }
+        const OTHER_HOST_TOKENS: &[&str] = &[
+            "openai",
+            "anthropic",
+            "claude",
+            "gemini",
+            "vertex",
+            "dashscope",
+            "moonshot",
+            "bigmodel",
+            "baichuan",
+            "minimax",
+            "mistral",
+            "cohere",
+            "perplexity",
+        ];
+        if OTHER_HOST_TOKENS.iter().any(|tok| host.contains(tok)) {
+            return Some(false);
+        }
+        return None;
+    }
+    classify_provider_name(trimmed)
+}
+
+/// Classifies an explicit provider/vendor hint string:
 /// - `Some(true)`  -> explicitly identifies DeepSeek
 /// - `Some(false)` -> explicitly identifies another competing platform
-/// - `None`        -> neutral/unrecognized
-fn classify_provider_hint(hint: &str) -> Option<bool> {
+/// - `None`        -> neutral/custom/protocol adapter label
+fn classify_provider_name(hint: &str) -> Option<bool> {
     let lower = hint.trim().to_ascii_lowercase();
     if lower.is_empty() {
         return None;
     }
+    if lower.contains("://") {
+        return classify_endpoint_hint(&lower);
+    }
     if lower.contains("deepseek") {
         return Some(true);
+    }
+    if matches!(
+        lower.as_str(),
+        "custom"
+            | "openai-compatible"
+            | "openai_compatible"
+            | "openai compatible"
+            | "anthropic-compatible"
+            | "anthropic_compatible"
+            | "anthropic compatible"
+    ) {
+        return None;
     }
     const OTHER_PLATFORMS: &[&str] = &[
         "openai",
@@ -889,6 +1040,91 @@ fn classify_provider_hint(hint: &str) -> Option<bool> {
         return Some(false);
     }
     None
+}
+
+fn collect_nonempty_strs<'a>(
+    obj: &'a serde_json::Map<String, Value>,
+    inner: Option<&'a serde_json::Map<String, Value>>,
+    keys: &[&str],
+) -> Vec<&'a str> {
+    let mut containers: Vec<&'a serde_json::Map<String, Value>> = vec![obj];
+    if let Some(inner_obj) = inner {
+        containers.push(inner_obj);
+    }
+    for sub_key in ["request", "metadata", "meta"] {
+        if let Some(sub) = obj.get(sub_key).and_then(|v| v.as_object()) {
+            containers.push(sub);
+        }
+        if let Some(inner_obj) = inner {
+            if let Some(sub) = inner_obj.get(sub_key).and_then(|v| v.as_object()) {
+                containers.push(sub);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for container in containers {
+        for &k in keys {
+            if let Some(s) = container
+                .get(k)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                out.push(s);
+            }
+        }
+    }
+    out
+}
+
+#[derive(Default)]
+struct AttributionSignals {
+    has_other_model: bool,
+    has_deepseek_model: bool,
+    has_other_provider: bool,
+    has_deepseek_provider: bool,
+    has_other_endpoint: bool,
+    has_deepseek_endpoint: bool,
+}
+
+impl AttributionSignals {
+    fn inspect(
+        obj: &serde_json::Map<String, Value>,
+        inner: Option<&serde_json::Map<String, Value>>,
+    ) -> Self {
+        let mut sig = Self::default();
+        for m in collect_nonempty_strs(obj, inner, MODEL_KEYS) {
+            if is_deepseek_model(m) {
+                sig.has_deepseek_model = true;
+            } else {
+                sig.has_other_model = true;
+            }
+        }
+        for p in collect_nonempty_strs(obj, inner, PROVIDER_KEYS) {
+            match classify_provider_name(p) {
+                Some(true) => sig.has_deepseek_provider = true,
+                Some(false) => sig.has_other_provider = true,
+                None => {}
+            }
+        }
+        for u in collect_nonempty_strs(obj, inner, ENDPOINT_KEYS) {
+            match classify_endpoint_hint(u) {
+                Some(true) => sig.has_deepseek_endpoint = true,
+                Some(false) => sig.has_other_endpoint = true,
+                None => {}
+            }
+        }
+        sig
+    }
+
+    fn is_other_platform(&self) -> bool {
+        self.has_other_model || self.has_other_provider || self.has_other_endpoint
+    }
+
+    fn has_strong_deepseek_evidence(&self) -> bool {
+        self.has_deepseek_model || self.has_deepseek_provider || self.has_deepseek_endpoint
+    }
 }
 
 fn first_nonempty_str<'a>(
@@ -1032,17 +1268,7 @@ fn event_looks_other_platform(val: &Value) -> bool {
         "assistant" => obj.get("message").and_then(|v| v.as_object()),
         _ => obj.get("response").and_then(|v| v.as_object()),
     };
-    if let Some(model) = first_nonempty_str(obj, inner, &["model"]) {
-        return !is_deepseek_model(model);
-    }
-    if let Some(hint) = first_nonempty_str(
-        obj,
-        inner,
-        &["provider", "vendor", "api_provider", "endpoint", "base_url", "url"],
-    ) {
-        return classify_provider_hint(hint) == Some(false);
-    }
-    false
+    AttributionSignals::inspect(obj, inner).is_other_platform()
 }
 
 fn verify_deepseek_attribution(
@@ -1053,32 +1279,19 @@ fn verify_deepseek_attribution(
     is_third_party_format: bool,
     batch_has_other_platform: bool,
 ) -> Option<EventParseOutcome> {
-    let model = first_nonempty_str(obj, inner, &["model"]);
-    let provider_hint = first_nonempty_str(
-        obj,
-        inner,
-        &["provider", "vendor", "api_provider", "endpoint", "base_url", "url"],
-    );
-    let provider_cls = provider_hint.and_then(classify_provider_hint);
+    let signals = AttributionSignals::inspect(obj, inner);
 
-    // 1. Explicit other model or competing provider -> skip as OtherPlatform.
-    if let Some(m) = model {
-        if !is_deepseek_model(m) {
-            return Some(EventParseOutcome::OtherPlatform);
-        }
-    }
-    if provider_cls == Some(false) {
+    // 1. Explicit other model, competing provider, or competing endpoint -> skip as OtherPlatform.
+    if signals.is_other_platform() {
         return Some(EventParseOutcome::OtherPlatform);
     }
 
-    // 2. Strong positive DeepSeek evidence (model contains "deepseek" OR provider/endpoint contains "deepseek").
-    let has_strong_evidence =
-        model.is_some_and(is_deepseek_model) || provider_cls == Some(true);
-    if has_strong_evidence {
+    // 2. Strong positive DeepSeek evidence across model, provider, or official DeepSeek endpoint.
+    if signals.has_strong_deepseek_evidence() {
         return None;
     }
 
-    // 3. No `model` and no DeepSeek `provider`/`base_url`:
+    // 3. No DeepSeek model, provider, or official endpoint:
     // Any third-party client record, third-party format (`token_usage_record`/`assistant`),
     // mixed log containing other platforms, or record without explicit source attribution
     // MUST be marked "无法核验" (Unverifiable) instead of silently attributing to DeepSeek!
@@ -1305,8 +1518,21 @@ fn parse_single_event(
     })
 }
 
-fn collect_raw_values(content: &str) -> Result<Vec<Value>> {
-    let trimmed = content.trim();
+fn split_array_objects(arr: &[Value]) -> (Vec<Value>, usize) {
+    let mut out = Vec::with_capacity(arr.len());
+    let mut malformed = 0usize;
+    for item in arr {
+        if item.is_object() {
+            out.push(item.clone());
+        } else {
+            malformed += 1;
+        }
+    }
+    (out, malformed)
+}
+
+fn collect_raw_values(content: &str) -> Result<(Vec<Value>, usize)> {
+    let trimmed = content.trim().trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
         bail!("导入内容为空");
     }
@@ -1314,20 +1540,34 @@ fn collect_raw_values(content: &str) -> Result<Vec<Value>> {
     // Try whole-document JSON first (single object, array, or wrapper with records/data/items).
     if let Ok(root) = serde_json::from_str::<Value>(trimmed) {
         if let Some(arr) = root.as_array() {
-            return Ok(arr.clone());
+            let (out, malformed) = split_array_objects(arr);
+            if !arr.is_empty() && out.is_empty() {
+                bail!(
+                    "未识别到有效的 JSON 或 JSONL 记录（格式错误 {malformed} 条），请确认导入文件格式"
+                );
+            }
+            return Ok((out, malformed));
         }
         if let Some(obj) = root.as_object() {
             for key in ["records", "data", "items"] {
                 if let Some(arr) = obj.get(key).and_then(|v| v.as_array()) {
-                    return Ok(arr.clone());
+                    let (out, malformed) = split_array_objects(arr);
+                    if !arr.is_empty() && out.is_empty() {
+                        bail!(
+                            "未识别到有效的 JSON 或 JSONL 记录（格式错误 {malformed} 条），请确认导入文件格式"
+                        );
+                    }
+                    return Ok((out, malformed));
                 }
             }
-            return Ok(vec![root]);
+            return Ok((vec![root], 0));
         }
+        bail!("未识别到有效的 JSON 或 JSONL 记录（格式错误 1 条），请确认导入文件格式");
     }
 
-    // Fall back to JSONL / SSE (`data: {...}`) line-by-line parsing.
+    // Fall back to JSONL / SSE (`data: {...}`) line-by-line parsing and count malformed lines explicitly.
     let mut out = Vec::new();
+    let mut malformed_lines = 0usize;
     for line in trimmed.lines() {
         let mut s = line.trim();
         if s.is_empty() || s.starts_with("event:") || s.starts_with(':') {
@@ -1339,15 +1579,20 @@ fn collect_raw_values(content: &str) -> Result<Vec<Value>> {
                 continue;
             }
         }
-        if let Ok(val) = serde_json::from_str::<Value>(s) {
-            out.push(val);
+        match serde_json::from_str::<Value>(s) {
+            Ok(val) if val.is_object() => out.push(val),
+            _ => malformed_lines += 1,
         }
     }
-    ensure!(
-        !out.is_empty(),
-        "未识别到有效的 JSON 或 JSONL 记录，请确认导入文件格式"
-    );
-    Ok(out)
+    if out.is_empty() {
+        if malformed_lines > 0 {
+            bail!(
+                "未识别到有效的 JSON 或 JSONL 记录（格式错误 {malformed_lines} 条），请确认导入文件格式"
+            );
+        }
+        bail!("未识别到有效的 JSON 或 JSONL 记录，请确认导入文件格式");
+    }
+    Ok((out, malformed_lines))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1355,6 +1600,7 @@ pub struct ParsedUsageBatch {
     pub records: Vec<ParsedDeepSeekRecord>,
     pub skipped_other_platform: usize,
     pub unverifiable: usize,
+    pub malformed_lines: usize,
 }
 
 fn should_replace_stream_record(
@@ -1372,10 +1618,10 @@ fn should_replace_stream_record(
 }
 
 /// Parses verified DeepSeek usage records, rejecting other platforms, flagging unattributed
-/// third-party/mixed records as unverifiable, and collapsing streaming chunks with identical
-/// `response_id` down to the final usage record.
+/// third-party/mixed records as unverifiable, counting malformed JSONL lines explicitly,
+/// and collapsing streaming chunks with identical `response_id` down to the final usage record.
 pub fn parse_usage_batch(content: &str, default_source: &str) -> Result<ParsedUsageBatch> {
-    let raw_values = collect_raw_values(content)?;
+    let (raw_values, malformed_lines) = collect_raw_values(content)?;
     let batch_has_other_platform = raw_values.iter().any(event_looks_other_platform);
 
     let mut by_response: HashMap<String, ParsedDeepSeekRecord> = HashMap::new();
@@ -1415,6 +1661,7 @@ pub fn parse_usage_batch(content: &str, default_source: &str) -> Result<ParsedUs
         records,
         skipped_other_platform,
         unverifiable,
+        malformed_lines,
     })
 }
 
@@ -1425,7 +1672,7 @@ pub fn parse_usage_records(
     let batch = parse_usage_batch(content, default_source)?;
     Ok((
         batch.records,
-        batch.skipped_other_platform + batch.unverifiable,
+        batch.skipped_other_platform + batch.unverifiable + batch.malformed_lines,
     ))
 }
 
@@ -1613,6 +1860,7 @@ pub fn import_usage_records(
         cross_client_overlaps,
         skipped_other_platform: batch.skipped_other_platform,
         unverifiable: batch.unverifiable,
+        malformed_lines: batch.malformed_lines,
         total_tokens_imported,
     })
 }

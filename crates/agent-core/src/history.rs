@@ -196,26 +196,99 @@ pub fn provider_meta(id: &str) -> (String, String) {
     }
 }
 
-fn deepseek_response_ids(db: &rusqlite::Connection) -> Result<HashSet<String>> {
-    let mut ids = HashSet::new();
-    let mut stmt = db.prepare(
-        "SELECT DISTINCT response FROM usage WHERE provider='deepseek' AND response != ''",
-    )?;
-    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-    for row in rows {
-        ids.insert(row?);
-    }
-    Ok(ids)
+#[derive(Default)]
+struct CrossClientDedupSets {
+    /// Non-empty response IDs with a verified final DeepSeek record (`complete=1 AND legacy=0`).
+    /// Only verified final DeepSeek records may supersede a verified Codex/Claude record.
+    deepseek_verified: HashSet<String>,
+    /// Non-empty response IDs with any DeepSeek record (verified, incomplete, or legacy).
+    deepseek_any: HashSet<String>,
+    /// Non-empty response IDs with a verified final Codex/Claude record in scope (`complete=1 AND legacy=0`).
+    client_verified: HashSet<String>,
 }
 
-fn is_cross_client_deepseek_dup(
+fn load_cross_client_dedup_sets(
+    db: &rusqlite::Connection,
+    enabled_filter: Option<&HashSet<String>>,
+) -> Result<CrossClientDedupSets> {
+    let include_deepseek = enabled_filter.is_none_or(|s| s.contains("deepseek"));
+    let include_codex = enabled_filter.is_none_or(|s| s.contains("codex"));
+    let include_claude = enabled_filter.is_none_or(|s| s.contains("claude"));
+    if !include_deepseek || (!include_codex && !include_claude) {
+        return Ok(CrossClientDedupSets::default());
+    }
+
+    let mut sets = CrossClientDedupSets::default();
+    {
+        let mut stmt = db.prepare(
+            "SELECT response, complete, legacy
+             FROM usage
+             WHERE provider='deepseek' AND response != ''",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (resp, complete, legacy) = row?;
+            if complete == 1 && legacy == 0 {
+                sets.deepseek_verified.insert(resp.clone());
+            }
+            sets.deepseek_any.insert(resp);
+        }
+    }
+
+    let client_sql = match (include_codex, include_claude) {
+        (true, true) => {
+            "SELECT DISTINCT response FROM usage
+             WHERE provider IN ('codex', 'claude') AND response != '' AND complete=1 AND legacy=0"
+        }
+        (true, false) => {
+            "SELECT DISTINCT response FROM usage
+             WHERE provider='codex' AND response != '' AND complete=1 AND legacy=0"
+        }
+        (false, true) => {
+            "SELECT DISTINCT response FROM usage
+             WHERE provider='claude' AND response != '' AND complete=1 AND legacy=0"
+        }
+        (false, false) => unreachable!(),
+    };
+    {
+        let mut stmt = db.prepare(client_sql)?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        for row in rows {
+            sets.client_verified.insert(row?);
+        }
+    }
+
+    Ok(sets)
+}
+
+fn should_skip_cross_client_row(
     prov: &str,
     response: &str,
-    deepseek_responses: &HashSet<String>,
+    complete: i64,
+    legacy: i64,
+    dedup: &CrossClientDedupSets,
 ) -> bool {
-    !response.is_empty()
-        && matches!(prov, "codex" | "claude")
-        && deepseek_responses.contains(response)
+    if response.is_empty() {
+        return false;
+    }
+    let is_verified = complete == 1 && legacy == 0;
+    match prov {
+        "codex" | "claude" => {
+            if is_verified {
+                dedup.deepseek_verified.contains(response)
+            } else {
+                dedup.deepseek_any.contains(response)
+            }
+        }
+        "deepseek" => !is_verified && dedup.client_verified.contains(response),
+        _ => false,
+    }
 }
 
 /// Computes the exact Unix timestamp (seconds) for local `00:00:00` of `date` in `tz`.
@@ -650,8 +723,9 @@ fn query_page_on_tx<Tz: TimeZone>(
         }
     } else {
         // Deduplicate shared DeepSeek API response IDs across Codex/Claude and DeepSeek
-        // so a single DeepSeek request made via Codex/Claude is never counted twice.
-        let deepseek_responses = deepseek_response_ids(db)?;
+        // so a single DeepSeek request made via Codex/Claude is never counted twice, and
+        // only verified final DeepSeek records can supersede complete Codex/Claude records.
+        let dedup = load_cross_client_dedup_sets(db, None)?;
         let mut stmt = db.prepare(
             "SELECT provider, response, at, tokens, complete, input_tokens, cache_read_tokens, output_tokens, legacy
              FROM usage
@@ -672,7 +746,7 @@ fn query_page_on_tx<Tz: TimeZone>(
         })?;
         for row in rows {
             let (prov, response, at, tokens, complete, inp, cr, out, legacy) = row?;
-            if is_cross_client_deepseek_dup(&prov, &response, &deepseek_responses) {
+            if should_skip_cross_client_row(&prov, &response, complete, legacy, &dedup) {
                 continue;
             }
             process_row(prov, at, tokens, complete, inp, cr, out, legacy);
@@ -863,12 +937,9 @@ pub fn dashboard_stats_with_tz<Tz: TimeZone>(
             .map(|s| s.enabled.into_iter().collect())
             .unwrap_or_default();
         if !enabled_set.is_empty() {
-            // Only deduplicate Codex/Claude against DeepSeek when DeepSeek itself is enabled in Overview.
-            let deepseek_responses = if enabled_set.contains("deepseek") {
-                deepseek_response_ids(&tx)?
-            } else {
-                HashSet::new()
-            };
+            // Only deduplicate Codex/Claude against DeepSeek for enabled platforms in Overview,
+            // and only allow verified final DeepSeek records to supersede complete Codex/Claude records.
+            let dedup = load_cross_client_dedup_sets(&tx, Some(&enabled_set))?;
             let mut stmt = tx.prepare(
                 "SELECT provider, response, at, tokens, complete, legacy FROM usage",
             )?;
@@ -887,7 +958,7 @@ pub fn dashboard_stats_with_tz<Tz: TimeZone>(
                 if !enabled_set.contains(&prov) {
                     continue;
                 }
-                if is_cross_client_deepseek_dup(&prov, &response, &deepseek_responses) {
+                if should_skip_cross_client_row(&prov, &response, complete, legacy, &dedup) {
                     continue;
                 }
                 process(at, tokens, complete, legacy);

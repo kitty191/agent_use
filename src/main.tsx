@@ -79,6 +79,7 @@ type DeepSeekImportResult = {
   cross_client_overlaps: number;
   skipped_other_platform: number;
   unverifiable: number;
+  malformed_lines: number;
   total_tokens_imported: number;
 };
 type DeepSeekMutationResponse = {
@@ -2187,11 +2188,10 @@ function App() {
         const r = res.result;
         const parts: string[] = [];
         if (r.imported > 0 || r.updated === 0) {
-          parts.push(
-            `新导入 ${r.imported} 条（+${r.total_tokens_imported.toLocaleString()} Tokens）`,
-          );
-        } else if (r.total_tokens_imported > 0) {
-          parts.push(`核验增量 +${r.total_tokens_imported.toLocaleString()} Tokens`);
+          parts.push(`导入 ${r.imported} 条`);
+        }
+        if (r.malformed_lines > 0) {
+          parts.push(`格式错误 ${r.malformed_lines} 条`);
         }
         if (r.updated > 0) parts.push(`修正流式最终用量 ${r.updated} 条`);
         if (r.in_progress > 0)
@@ -2202,6 +2202,9 @@ function App() {
         if (r.unverifiable > 0) parts.push(`无法核验 ${r.unverifiable} 条`);
         if (r.cross_client_overlaps > 0)
           parts.push(`跨客户端重叠 ${r.cross_client_overlaps} 条（总览自动去重）`);
+        if (r.total_tokens_imported > 0) {
+          parts.push(`核验增量 +${r.total_tokens_imported.toLocaleString()} Tokens`);
+        }
         const nothingUsable =
           r.imported === 0 &&
           r.updated === 0 &&
@@ -3055,7 +3058,7 @@ function App() {
                     <summary>如何获取可核验的 DeepSeek 用量文件？</summary>
                     <div className="bridge-box">
                       <p className="bridge-note">
-                        本机未检测到自动落盘官方 <code>usage</code> 的 DeepSeek 客户端日志。可将开放平台 API（Chat Completions / Responses / Anthropic 兼容接口）响应、代理抓包或第三方客户端导出的 JSON / JSONL / SSE 保存后在此导入。每条记录需包含 <code>model</code>（或 DeepSeek 来源归属）、<code>id</code>（或 <code>response_id</code>）、<code>created</code>（或 RFC3339 <code>timestamp</code>）与官方 <code>usage</code> 字段；非 DeepSeek 模型会自动跳过，缺少归属证据的第三方混合记录将标记为「无法核验」，流式响应只把最终用量计入已核验统计。
+                        本机未检测到自动落盘官方 <code>usage</code> 的 DeepSeek 客户端日志。可将开放平台 API（Chat Completions / Responses / Anthropic 兼容接口）响应、代理抓包或第三方客户端导出的 JSON / JSONL / SSE 保存后在此导入。每条记录需包含 <code>model</code>（或 DeepSeek 提供方 / 官方接口地址如 <code>https://api.deepseek.com</code>）、<code>id</code>（或 <code>response_id</code>）、<code>created</code>（或 RFC3339 <code>timestamp</code>）与官方 <code>usage</code> 字段；非 DeepSeek 模型会自动跳过，缺少归属证据的第三方混合记录将标记为「无法核验」，损坏行会单独统计为「格式错误」，流式响应只把最终用量计入已核验统计。
                       </p>
                       <pre className="bridge-pre">
                         {`{"id":"chatcmpl-demo-1","model":"deepseek-chat","created":1765000000,"source":"open_platform_api","usage":{"prompt_tokens":1000,"prompt_cache_hit_tokens":800,"prompt_cache_miss_tokens":200,"completion_tokens":200,"total_tokens":1200}}`}

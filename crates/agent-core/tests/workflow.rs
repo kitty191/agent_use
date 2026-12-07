@@ -5921,3 +5921,350 @@ else:
 
     Ok(())
 }
+
+#[test]
+fn deepseek_incomplete_response_does_not_eclipse_verified_codex_or_claude_totals() -> anyhow::Result<()> {
+    use chrono::{FixedOffset, NaiveDate};
+
+    let tz = FixedOffset::east_opt(8 * 3600).unwrap();
+    let today = NaiveDate::from_ymd_opt(2026, 12, 6).unwrap();
+    let dir = tempdir()?;
+    let store = Store::open(&dir.path().join("cross_client_incomplete.sqlite"))?;
+    store.settings(false, || {
+        vec![
+            agent("codex", "installed"),
+            agent("claude", "installed"),
+            agent("deepseek", "installed"),
+        ]
+    })?;
+    store.select(vec!["codex".into(), "claude".into(), "deepseek".into()])?;
+
+    let ts = chrono::DateTime::parse_from_rfc3339("2026-12-06T14:00:00+08:00")?.timestamp();
+
+    // Stage 1 (Codex): Codex records verified final usage of 500 tokens for `resp-p1-codex`.
+    store.connect()?.execute(
+        "INSERT INTO usage(provider,session,response,at,tokens,at_ns,complete,legacy)
+         VALUES('codex','s-codex','resp-p1-codex',?1,500,?2,1,0)",
+        rusqlite::params![ts, ts * 1_000_000_000],
+    )?;
+
+    let ov1 = history::dashboard_stats_with_tz(&store, None, today, &tz)?;
+    assert_eq!(ov1.tokens_1d, Some(500));
+    assert_eq!(ov1.tokens_total, Some(500));
+    assert_eq!(ov1.steps_total, 1);
+    assert_eq!(ov1.incomplete_steps_total, 0);
+    let hist1 = history::query_with_tz(&store, Granularity::Day, 0, None, None, None, today, &tz)?;
+    assert_eq!(hist1.summary.verified_tokens, Some(500));
+    assert_eq!(hist1.summary.verified_steps, 1);
+    assert_eq!(hist1.summary.incomplete_steps, 0);
+
+    // Stage 2 (Codex + incomplete DeepSeek): importing an in-progress 350-token DeepSeek chunk
+    // for the SAME response must NOT erase Codex's verified 500 tokens in Overview or History!
+    let ds_mid = json!({
+        "id": "resp-p1-codex",
+        "object": "chat.completion.chunk",
+        "model": "deepseek-chat",
+        "timestamp": "2026-12-06T14:00:00+08:00",
+        "choices": [{"index": 0, "delta": {"content": "part"}, "finish_reason": null}],
+        "usage": {"prompt_tokens": 300, "completion_tokens": 50, "total_tokens": 350}
+    })
+    .to_string();
+    let imp_mid =
+        deepseek::import_usage_records(&store, &ds_mid, deepseek::SOURCE_THIRD_PARTY_CLIENT)?;
+    assert_eq!(imp_mid.in_progress, 1);
+    assert_eq!(imp_mid.imported, 0);
+
+    let ov2 = history::dashboard_stats_with_tz(&store, None, today, &tz)?;
+    assert_eq!(ov2.tokens_1d, Some(500));
+    assert_eq!(ov2.tokens_30d, Some(500));
+    assert_eq!(ov2.tokens_total, Some(500));
+    assert_eq!(ov2.steps_total, 1);
+    assert_eq!(ov2.incomplete_steps_total, 0);
+    let hist2 = history::query_with_tz(&store, Granularity::Day, 0, None, None, None, today, &tz)?;
+    assert_eq!(hist2.summary.verified_tokens, Some(500));
+    assert_eq!(hist2.summary.verified_steps, 1);
+    assert_eq!(hist2.summary.incomplete_steps, 0);
+    assert!(hist2
+        .summary
+        .providers
+        .iter()
+        .any(|p| p.id == "codex" && p.verified_tokens == Some(500)));
+
+    // Single-provider DeepSeek view still reflects its own pending incomplete chunk accurately.
+    let hist2_ds_only = history::query_with_tz(
+        &store,
+        Granularity::Day,
+        0,
+        Some("deepseek"),
+        None,
+        None,
+        today,
+        &tz,
+    )?;
+    assert_eq!(hist2_ds_only.summary.verified_tokens, None);
+    assert_eq!(hist2_ds_only.summary.incomplete_steps, 1);
+
+    // When Codex is disabled in Overview (only DeepSeek enabled), Overview reflects DeepSeek's own incomplete chunk.
+    store.select(vec!["deepseek".into()])?;
+    let ov2_ds_only = history::dashboard_stats_with_tz(&store, None, today, &tz)?;
+    assert_eq!(ov2_ds_only.tokens_total, None);
+    assert_eq!(ov2_ds_only.incomplete_steps_total, 1);
+    store.select(vec!["codex".into(), "claude".into(), "deepseek".into()])?;
+
+    // Stage 3 (Codex + final DeepSeek): importing DeepSeek final 500 tokens supersedes Codex cleanly, keeping 500!
+    let ds_final = json!({
+        "id": "resp-p1-codex",
+        "object": "chat.completion.chunk",
+        "model": "deepseek-chat",
+        "timestamp": "2026-12-06T14:00:02+08:00",
+        "choices": [],
+        "usage": {"prompt_tokens": 300, "completion_tokens": 200, "total_tokens": 500}
+    })
+    .to_string();
+    let imp_final =
+        deepseek::import_usage_records(&store, &ds_final, deepseek::SOURCE_THIRD_PARTY_CLIENT)?;
+    assert_eq!(imp_final.updated, 1);
+    assert_eq!(imp_final.cross_client_overlaps, 1);
+    assert_eq!(imp_final.total_tokens_imported, 500);
+
+    let ov3 = history::dashboard_stats_with_tz(&store, None, today, &tz)?;
+    assert_eq!(ov3.tokens_1d, Some(500));
+    assert_eq!(ov3.tokens_30d, Some(500));
+    assert_eq!(ov3.tokens_total, Some(500));
+    assert_eq!(ov3.steps_total, 1);
+    assert_eq!(ov3.incomplete_steps_total, 0);
+    let hist3 = history::query_with_tz(&store, Granularity::Day, 0, None, None, None, today, &tz)?;
+    assert_eq!(hist3.summary.verified_tokens, Some(500));
+    assert_eq!(hist3.summary.verified_steps, 1);
+    assert_eq!(hist3.summary.incomplete_steps, 0);
+    assert!(hist3
+        .summary
+        .providers
+        .iter()
+        .any(|p| p.id == "deepseek" && p.verified_tokens == Some(500)));
+    assert!(!hist3.summary.providers.iter().any(|p| p.id == "codex"));
+
+    // Verify the exact same 3-stage invariant for Claude as well (+500 -> 1000 across all 3 stages).
+    store.connect()?.execute(
+        "INSERT INTO usage(provider,session,response,at,tokens,at_ns,complete,legacy)
+         VALUES('claude','s-claude','msg-p1-claude',?1,500,?2,1,0)",
+        rusqlite::params![ts + 60, (ts + 60) * 1_000_000_000],
+    )?;
+    assert_eq!(
+        history::dashboard_stats_with_tz(&store, None, today, &tz)?.tokens_total,
+        Some(1000)
+    );
+    let ds_claude_mid = json!({
+        "id": "msg-p1-claude",
+        "object": "chat.completion.chunk",
+        "model": "deepseek-chat",
+        "timestamp": "2026-12-06T14:01:00+08:00",
+        "choices": [{"index": 0, "delta": {"content": "part"}, "finish_reason": null}],
+        "usage": {"total_tokens": 350}
+    })
+    .to_string();
+    deepseek::import_usage_records(&store, &ds_claude_mid, deepseek::SOURCE_THIRD_PARTY_CLIENT)?;
+    let ov_c_mid = history::dashboard_stats_with_tz(&store, None, today, &tz)?;
+    assert_eq!(ov_c_mid.tokens_total, Some(1000));
+    assert_eq!(ov_c_mid.incomplete_steps_total, 0);
+    let hist_c_mid =
+        history::query_with_tz(&store, Granularity::Day, 0, None, None, None, today, &tz)?;
+    assert_eq!(hist_c_mid.summary.verified_tokens, Some(1000));
+    assert_eq!(hist_c_mid.summary.incomplete_steps, 0);
+
+    let ds_claude_final = json!({
+        "id": "msg-p1-claude",
+        "object": "chat.completion.chunk",
+        "model": "deepseek-chat",
+        "timestamp": "2026-12-06T14:01:02+08:00",
+        "choices": [],
+        "usage": {"total_tokens": 500}
+    })
+    .to_string();
+    deepseek::import_usage_records(&store, &ds_claude_final, deepseek::SOURCE_THIRD_PARTY_CLIENT)?;
+    let ov_c_fin = history::dashboard_stats_with_tz(&store, None, today, &tz)?;
+    assert_eq!(ov_c_fin.tokens_total, Some(1000));
+    assert_eq!(ov_c_fin.incomplete_steps_total, 0);
+    let hist_c_fin =
+        history::query_with_tz(&store, Granularity::Day, 0, None, None, None, today, &tz)?;
+    assert_eq!(hist_c_fin.summary.verified_tokens, Some(1000));
+    assert_eq!(hist_c_fin.summary.incomplete_steps, 0);
+    Ok(())
+}
+
+#[test]
+fn deepseek_import_combines_model_provider_and_official_endpoint_attribution() -> anyhow::Result<()> {
+    use chrono::{FixedOffset, NaiveDate};
+
+    let tz = FixedOffset::east_opt(8 * 3600).unwrap();
+    let today = NaiveDate::from_ymd_opt(2026, 12, 6).unwrap();
+    let dir = tempdir()?;
+    let store = Store::open(&dir.path().join("endpoint_attribution.sqlite"))?;
+    store.settings(false, || vec![agent("deepseek", "installed")])?;
+    store.select(vec!["deepseek".into()])?;
+
+    // 1. Exact reported case: provider="custom" + base_url="https://api.deepseek.com" (300 tokens).
+    let custom_official = json!({
+        "id": "resp-custom-official-1",
+        "timestamp": "2026-12-06T12:00:00+08:00",
+        "provider": "custom",
+        "base_url": "https://api.deepseek.com",
+        "usage": {"prompt_tokens": 200, "completion_tokens": 100, "total_tokens": 300}
+    })
+    .to_string();
+    let res1 = deepseek::import_usage_records(
+        &store,
+        &custom_official,
+        deepseek::SOURCE_THIRD_PARTY_CLIENT,
+    )?;
+    assert_eq!(res1.imported, 1);
+    assert_eq!(res1.unverifiable, 0);
+    assert_eq!(res1.skipped_other_platform, 0);
+    assert_eq!(res1.malformed_lines, 0);
+    assert_eq!(res1.total_tokens_imported, 300);
+
+    // 2. Mixed log verifying comprehensive signal checks across model, provider, and endpoint:
+    let mixed = [
+        // Accepted: openai-compatible + camelCase official baseUrl (200 tokens)
+        json!({
+            "id": "resp-compat-official-2",
+            "timestamp": "2026-12-06T12:01:00+08:00",
+            "provider": "openai-compatible",
+            "baseUrl": "https://api.deepseek.com/v1",
+            "usage": {"total_tokens": 200}
+        })
+        .to_string(),
+        // Accepted: nested request endpoint on official Anthropic-compatible DeepSeek URL (150 tokens)
+        json!({
+            "id": "resp-anthropic-official-3",
+            "timestamp": "2026-12-06T12:02:00+08:00",
+            "provider": "custom",
+            "request": {"endpoint": "https://api.deepseek.com/anthropic/v1/messages"},
+            "usage": {"total_tokens": 150}
+        })
+        .to_string(),
+        // Rejected (OtherPlatform): explicit GPT model MUST be excluded even with official DeepSeek URL!
+        json!({
+            "id": "resp-gpt-spoof-url",
+            "timestamp": "2026-12-06T12:03:00+08:00",
+            "model": "gpt-4o",
+            "provider": "custom",
+            "base_url": "https://api.deepseek.com",
+            "usage": {"total_tokens": 1200}
+        })
+        .to_string(),
+        // Rejected (OtherPlatform): provider="custom" + competing OpenAI URL (even with "deepseek" in query!)
+        json!({
+            "id": "resp-custom-openai-url",
+            "timestamp": "2026-12-06T12:04:00+08:00",
+            "provider": "custom",
+            "base_url": "https://api.openai.com/v1?ref=deepseek",
+            "usage": {"total_tokens": 400}
+        })
+        .to_string(),
+        // Unverifiable: spoofed non-deepseek.com host containing "deepseek"
+        json!({
+            "id": "resp-spoof-host",
+            "timestamp": "2026-12-06T12:05:00+08:00",
+            "provider": "custom",
+            "base_url": "https://evil-deepseek.example.com/v1",
+            "usage": {"total_tokens": 400}
+        })
+        .to_string(),
+        // Unverifiable: neutral custom proxy host with no model
+        json!({
+            "id": "resp-neutral-proxy",
+            "timestamp": "2026-12-06T12:06:00+08:00",
+            "provider": "custom",
+            "base_url": "https://proxy.example.com/v1",
+            "usage": {"total_tokens": 400}
+        })
+        .to_string(),
+    ]
+    .join("\n");
+
+    let res2 =
+        deepseek::import_usage_records(&store, &mixed, deepseek::SOURCE_THIRD_PARTY_CLIENT)?;
+    assert_eq!(res2.imported, 2);
+    assert_eq!(res2.skipped_other_platform, 2);
+    assert_eq!(res2.unverifiable, 2);
+    assert_eq!(res2.malformed_lines, 0);
+    assert_eq!(res2.total_tokens_imported, 350);
+
+    let stats = history::dashboard_stats_with_tz(&store, Some("deepseek"), today, &tz)?;
+    assert_eq!(stats.tokens_1d, Some(650));
+    assert_eq!(stats.tokens_total, Some(650));
+    assert_eq!(stats.steps_total, 3);
+    Ok(())
+}
+
+#[test]
+fn deepseek_import_counts_malformed_jsonl_lines_explicitly() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let store = Store::open(&dir.path().join("malformed_jsonl.sqlite"))?;
+    store.settings(false, || vec![agent("deepseek", "installed")])?;
+    store.select(vec!["deepseek".into()])?;
+
+    // 1 valid DeepSeek record + 1 broken JSON line -> imported=1, malformed_lines=1, unverifiable=0!
+    let mixed_corrupt = [
+        json!({
+            "id": "chatcmpl-valid-line-1",
+            "model": "deepseek-chat",
+            "timestamp": "2026-12-06T10:00:00+08:00",
+            "usage": {"prompt_tokens": 200, "completion_tokens": 100, "total_tokens": 300}
+        })
+        .to_string(),
+        "{\"id\":\"chatcmpl-broken-line-2\",\"model\":\"deepseek-chat\"".to_string(),
+    ]
+    .join("\n");
+
+    let res1 = deepseek::import_usage_records(
+        &store,
+        &mixed_corrupt,
+        deepseek::SOURCE_OPEN_PLATFORM_API,
+    )?;
+    assert_eq!(res1.imported, 1);
+    assert_eq!(res1.malformed_lines, 1);
+    assert_eq!(res1.unverifiable, 0);
+    assert_eq!(res1.skipped_other_platform, 0);
+    assert_eq!(res1.total_tokens_imported, 300);
+
+    // SSE stream with valid framing lines (`event:`, `:`, `[DONE]`), 1 valid record, 1 broken `data:` line, and 1 non-object line.
+    let sse_mixed = [
+        ": keep-alive".to_string(),
+        "event: message".to_string(),
+        format!(
+            "data: {}",
+            json!({
+                "id": "chatcmpl-sse-valid-2",
+                "model": "deepseek-reasoner",
+                "created": 1796525000,
+                "usage": {"total_tokens": 450}
+            })
+        ),
+        "data: {\"id\":\"corrupt-sse\"".to_string(),
+        "12345".to_string(),
+        "data: [DONE]".to_string(),
+    ]
+    .join("\n");
+    let res2 =
+        deepseek::import_usage_records(&store, &sse_mixed, deepseek::SOURCE_OPEN_PLATFORM_API)?;
+    assert_eq!(res2.imported, 1);
+    assert_eq!(res2.malformed_lines, 2);
+    assert_eq!(res2.unverifiable, 0);
+    assert_eq!(res2.total_tokens_imported, 450);
+
+    // File where every non-empty line is malformed returns an explicit error mentioning the malformed count.
+    let all_broken = "{broken line 1\nnot json at all\n";
+    let err = deepseek::import_usage_records(
+        &store,
+        all_broken,
+        deepseek::SOURCE_OPEN_PLATFORM_API,
+    )
+    .expect_err("all-malformed file should fail");
+    assert!(
+        err.to_string().contains("格式错误 2 条"),
+        "expected malformed count in error, got: {err}"
+    );
+    Ok(())
+}
