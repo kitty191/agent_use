@@ -895,7 +895,11 @@ fn extract_endpoint_host(raw: &str) -> Option<String> {
         .next()
         .unwrap_or("")
         .trim();
-    if authority.is_empty() {
+    if authority.is_empty()
+        || authority
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
         return None;
     }
     let host_port = authority
@@ -903,9 +907,21 @@ fn extract_endpoint_host(raw: &str) -> Option<String> {
         .map(|(_, hp)| hp)
         .unwrap_or(authority);
     let host = if let Some(rest) = host_port.strip_prefix('[') {
-        rest.split(']').next().unwrap_or("")
+        let (ipv6_host, after_bracket) = rest.split_once(']')?;
+        if !after_bracket.is_empty() {
+            let port = after_bracket.strip_prefix(':')?;
+            if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+        }
+        ipv6_host
+    } else if let Some((h, port)) = host_port.split_once(':') {
+        if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        h
     } else {
-        host_port.split(':').next().unwrap_or("")
+        host_port
     };
     let host = host.trim_end_matches('.');
     if host.is_empty() {
@@ -923,84 +939,70 @@ fn is_official_deepseek_host(host: &str) -> bool {
     host_matches_domain(host, "deepseek.com")
 }
 
-/// Classifies an endpoint/URL hint string by host:
+/// Pure host-only classifier (leaf function; never recurses).
 /// - `Some(true)`  -> official DeepSeek domain (`deepseek.com` or `*.deepseek.com`)
 /// - `Some(false)` -> explicit competing platform domain/host
 /// - `None`        -> neutral/custom proxy or unrecognized host
-fn classify_endpoint_hint(raw: &str) -> Option<bool> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
+fn classify_url_host(host: &str) -> Option<bool> {
+    if is_official_deepseek_host(host) {
+        return Some(true);
     }
-    if let Some(host) = extract_endpoint_host(trimmed) {
-        if is_official_deepseek_host(&host) {
-            return Some(true);
-        }
-        const OTHER_PLATFORM_DOMAINS: &[&str] = &[
-            "openai.com",
-            "anthropic.com",
-            "googleapis.com",
-            "dashscope.aliyuncs.com",
-            "dashscope-intl.aliyuncs.com",
-            "moonshot.cn",
-            "moonshot.ai",
-            "bigmodel.cn",
-            "baichuan-ai.com",
-            "minimax.chat",
-            "minimaxi.com",
-            "mistral.ai",
-            "cohere.ai",
-            "cohere.com",
-            "x.ai",
-            "perplexity.ai",
-            "groq.com",
-        ];
-        if OTHER_PLATFORM_DOMAINS
-            .iter()
-            .any(|d| host_matches_domain(&host, d))
-        {
-            return Some(false);
-        }
-        const OTHER_HOST_TOKENS: &[&str] = &[
-            "openai",
-            "anthropic",
-            "claude",
-            "gemini",
-            "vertex",
-            "dashscope",
-            "moonshot",
-            "bigmodel",
-            "baichuan",
-            "minimax",
-            "mistral",
-            "cohere",
-            "perplexity",
-        ];
-        if OTHER_HOST_TOKENS.iter().any(|tok| host.contains(tok)) {
-            return Some(false);
-        }
-        return None;
+    const OTHER_PLATFORM_DOMAINS: &[&str] = &[
+        "openai.com",
+        "anthropic.com",
+        "googleapis.com",
+        "dashscope.aliyuncs.com",
+        "dashscope-intl.aliyuncs.com",
+        "moonshot.cn",
+        "moonshot.ai",
+        "bigmodel.cn",
+        "baichuan-ai.com",
+        "minimax.chat",
+        "minimaxi.com",
+        "mistral.ai",
+        "cohere.ai",
+        "cohere.com",
+        "x.ai",
+        "perplexity.ai",
+        "groq.com",
+    ];
+    if OTHER_PLATFORM_DOMAINS
+        .iter()
+        .any(|d| host_matches_domain(host, d))
+    {
+        return Some(false);
     }
-    classify_provider_name(trimmed)
+    const OTHER_HOST_TOKENS: &[&str] = &[
+        "openai",
+        "anthropic",
+        "claude",
+        "gemini",
+        "vertex",
+        "dashscope",
+        "moonshot",
+        "bigmodel",
+        "baichuan",
+        "minimax",
+        "mistral",
+        "cohere",
+        "perplexity",
+    ];
+    if OTHER_HOST_TOKENS.iter().any(|tok| host.contains(tok)) {
+        return Some(false);
+    }
+    None
 }
 
-/// Classifies an explicit provider/vendor hint string:
-/// - `Some(true)`  -> explicitly identifies DeepSeek
-/// - `Some(false)` -> explicitly identifies another competing platform
-/// - `None`        -> neutral/custom/protocol adapter label
-fn classify_provider_name(hint: &str) -> Option<bool> {
-    let lower = hint.trim().to_ascii_lowercase();
+/// Pure non-URL provider/vendor label classifier (leaf function; never handles URLs or recurses).
+fn classify_provider_label(lower: &str) -> Option<bool> {
     if lower.is_empty() {
         return None;
-    }
-    if lower.contains("://") {
-        return classify_endpoint_hint(&lower);
     }
     if lower.contains("deepseek") {
         return Some(true);
     }
     if matches!(
-        lower.as_str(),
+        lower,
         "custom"
             | "openai-compatible"
             | "openai_compatible"
@@ -1040,6 +1042,38 @@ fn classify_provider_name(hint: &str) -> Option<bool> {
         return Some(false);
     }
     None
+}
+
+/// Classifies an endpoint/URL hint string in a single pass without mutual recursion:
+/// - URL strings (`*://*`) are parsed strictly as URLs once; unparseable URLs return `None`.
+/// - Bare hostnames are classified strictly by host.
+/// - Non-URL labels fall back directly to leaf `classify_provider_label`.
+fn classify_endpoint_hint(raw: &str) -> Option<bool> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains("://") {
+        return extract_endpoint_host(trimmed).and_then(|host| classify_url_host(&host));
+    }
+    if let Some(host) = extract_endpoint_host(trimmed) {
+        return classify_url_host(&host);
+    }
+    classify_provider_label(&trimmed.to_ascii_lowercase())
+}
+
+/// Classifies an explicit provider/vendor hint string in a single pass without mutual recursion:
+/// - URL strings (`*://*`) are parsed strictly as URLs once; unparseable URLs return `None`.
+/// - Non-URL labels use leaf `classify_provider_label`.
+fn classify_provider_name(hint: &str) -> Option<bool> {
+    let lower = hint.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    if lower.contains("://") {
+        return extract_endpoint_host(&lower).and_then(|host| classify_url_host(&host));
+    }
+    classify_provider_label(&lower)
 }
 
 fn collect_nonempty_strs<'a>(
@@ -1531,6 +1565,173 @@ fn split_array_objects(arr: &[Value]) -> (Vec<Value>, usize) {
     (out, malformed)
 }
 
+fn looks_like_sse(trimmed: &str) -> bool {
+    trimmed.lines().any(|line| {
+        let s = line.trim();
+        s == "data" || s.starts_with("data:")
+    })
+}
+
+fn attach_sse_event_type_if_known(val: &mut Value, event_name: Option<&str>) {
+    let Some(ev) = event_name.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let lower = ev.to_ascii_lowercase();
+    let is_lifecycle = lower.starts_with("response.")
+        || matches!(
+            lower.as_str(),
+            "message_start" | "message_delta" | "message_stop" | "content_block_delta"
+        );
+    if !is_lifecycle {
+        return;
+    }
+    if let Some(obj) = val.as_object_mut() {
+        if !obj.contains_key("type") {
+            obj.insert("type".into(), Value::String(ev.to_string()));
+        }
+    }
+}
+
+fn flush_sse_event(
+    data_lines: &mut Vec<String>,
+    current_event: &mut Option<String>,
+    out: &mut Vec<Value>,
+    malformed_lines: &mut usize,
+) {
+    if data_lines.is_empty() {
+        *current_event = None;
+        return;
+    }
+    let lines = std::mem::take(data_lines);
+    let event_name = current_event.take();
+
+    let joined = lines.join("\n");
+    let joined_trimmed = joined.trim();
+    if joined_trimmed.is_empty() || joined_trimmed == "[DONE]" {
+        return;
+    }
+
+    // 1. Standard W3C SSE event: single `data:` line or multi-line JSON payload joined with `\n`.
+    match serde_json::from_str::<Value>(joined_trimmed) {
+        Ok(mut val) if val.is_object() => {
+            attach_sse_event_type_if_known(&mut val, event_name.as_deref());
+            out.push(val);
+            return;
+        }
+        Ok(_) => {
+            *malformed_lines += 1;
+            return;
+        }
+        Err(_) => {}
+    }
+
+    // 2. Compact SSE stream without blank lines separating consecutive `data: {...}` events.
+    if lines.len() > 1 {
+        let mut line_objects = Vec::new();
+        let mut line_malformed = 0usize;
+        let mut saw_done = false;
+        for dl in &lines {
+            let s = dl.trim();
+            if s.is_empty() {
+                continue;
+            }
+            if s == "[DONE]" {
+                saw_done = true;
+                continue;
+            }
+            match serde_json::from_str::<Value>(s) {
+                Ok(mut val) if val.is_object() => {
+                    attach_sse_event_type_if_known(&mut val, event_name.as_deref());
+                    line_objects.push(val);
+                }
+                _ => line_malformed += 1,
+            }
+        }
+        if !line_objects.is_empty() || saw_done {
+            out.extend(line_objects);
+            *malformed_lines += line_malformed;
+            return;
+        }
+    }
+
+    // Single malformed SSE event payload (either 1 broken line or broken multi-line JSON).
+    *malformed_lines += 1;
+}
+
+fn parse_sse_values(trimmed: &str) -> (Vec<Value>, usize) {
+    let mut out = Vec::new();
+    let mut malformed_lines = 0usize;
+    let mut data_lines: Vec<String> = Vec::new();
+    let mut current_event: Option<String> = None;
+
+    for raw_line in trimmed.lines() {
+        let s = raw_line.trim();
+        if s.is_empty() {
+            flush_sse_event(&mut data_lines, &mut current_event, &mut out, &mut malformed_lines);
+            continue;
+        }
+        // SSE comment line
+        if s.starts_with(':') {
+            continue;
+        }
+        // SSE `data` field
+        if s == "data" {
+            data_lines.push(String::new());
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("data:") {
+            let payload = rest.strip_prefix(' ').unwrap_or(rest);
+            data_lines.push(payload.to_string());
+            continue;
+        }
+        // SSE `event` control field
+        if s == "event" {
+            if !data_lines.is_empty() && current_event.is_some() {
+                flush_sse_event(&mut data_lines, &mut current_event, &mut out, &mut malformed_lines);
+            }
+            current_event = Some(String::new());
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("event:") {
+            if !data_lines.is_empty() && current_event.is_some() {
+                flush_sse_event(&mut data_lines, &mut current_event, &mut out, &mut malformed_lines);
+            }
+            current_event = Some(rest.trim().to_string());
+            continue;
+        }
+        // SSE `id` control field (per W3C SSE spec: any value without NUL)
+        if s == "id" {
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("id:") {
+            if !rest.contains('\0') {
+                continue;
+            }
+            malformed_lines += 1;
+            continue;
+        }
+        // SSE `retry` control field (per W3C SSE spec: ASCII digits in milliseconds)
+        if let Some(rest) = s.strip_prefix("retry:") {
+            let val = rest.trim();
+            if !val.is_empty() && val.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            malformed_lines += 1;
+            continue;
+        }
+
+        // Unrecognized non-SSE line: flush any pending SSE event first, then check if it's a JSON object or malformed.
+        flush_sse_event(&mut data_lines, &mut current_event, &mut out, &mut malformed_lines);
+        match serde_json::from_str::<Value>(s) {
+            Ok(val) if val.is_object() => out.push(val),
+            _ => malformed_lines += 1,
+        }
+    }
+
+    flush_sse_event(&mut data_lines, &mut current_event, &mut out, &mut malformed_lines);
+    (out, malformed_lines)
+}
+
 fn collect_raw_values(content: &str) -> Result<(Vec<Value>, usize)> {
     let trimmed = content.trim().trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
@@ -1565,25 +1766,24 @@ fn collect_raw_values(content: &str) -> Result<(Vec<Value>, usize)> {
         bail!("未识别到有效的 JSON 或 JSONL 记录（格式错误 1 条），请确认导入文件格式");
     }
 
-    // Fall back to JSONL / SSE (`data: {...}`) line-by-line parsing and count malformed lines explicitly.
-    let mut out = Vec::new();
-    let mut malformed_lines = 0usize;
-    for line in trimmed.lines() {
-        let mut s = line.trim();
-        if s.is_empty() || s.starts_with("event:") || s.starts_with(':') {
-            continue;
-        }
-        if let Some(rest) = s.strip_prefix("data:") {
-            s = rest.trim();
-            if s.is_empty() || s == "[DONE]" {
+    // Parse SSE (`text/event-stream`) by events when `data:` lines are present; otherwise parse JSONL line-by-line.
+    let (out, malformed_lines) = if looks_like_sse(trimmed) {
+        parse_sse_values(trimmed)
+    } else {
+        let mut vals = Vec::new();
+        let mut malformed = 0usize;
+        for line in trimmed.lines() {
+            let s = line.trim();
+            if s.is_empty() {
                 continue;
             }
+            match serde_json::from_str::<Value>(s) {
+                Ok(val) if val.is_object() => vals.push(val),
+                _ => malformed += 1,
+            }
         }
-        match serde_json::from_str::<Value>(s) {
-            Ok(val) if val.is_object() => out.push(val),
-            _ => malformed_lines += 1,
-        }
-    }
+        (vals, malformed)
+    };
     if out.is_empty() {
         if malformed_lines > 0 {
             bail!(

@@ -6268,3 +6268,163 @@ fn deepseek_import_counts_malformed_jsonl_lines_explicitly() -> anyhow::Result<(
     );
     Ok(())
 }
+
+#[test]
+fn deepseek_import_handles_unparseable_urls_without_recursion_and_continues_batch() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let store = Store::open(&dir.path().join("unparseable_urls.sqlite"))?;
+    store.settings(false, || vec![agent("deepseek", "installed")])?;
+    store.select(vec!["deepseek".into()])?;
+
+    // Unparseable / unsupported-scheme URLs in both `base_url` and `provider` must NEVER recurse
+    // or crash; they must resolve cleanly to `unverifiable`, while valid records in the same file still import!
+    let batch = [
+        json!({
+            "id": "resp-bad-scheme",
+            "timestamp": "2026-12-07T10:00:00+08:00",
+            "provider": "custom",
+            "base_url": "ftp://api.deepseek.com/v1",
+            "usage": {"total_tokens": 100}
+        })
+        .to_string(),
+        json!({
+            "id": "resp-empty-authority",
+            "timestamp": "2026-12-07T10:01:00+08:00",
+            "provider": "https://",
+            "base_url": "https:///v1/chat/completions",
+            "usage": {"total_tokens": 110}
+        })
+        .to_string(),
+        json!({
+            "id": "resp-bad-port",
+            "timestamp": "2026-12-07T10:02:00+08:00",
+            "provider": "custom",
+            "base_url": "https://api.deepseek.com:notaport/v1",
+            "usage": {"total_tokens": 120}
+        })
+        .to_string(),
+        json!({
+            "id": "resp-custom-scheme-provider",
+            "timestamp": "2026-12-07T10:03:00+08:00",
+            "provider": "custom://deepseek",
+            "usage": {"total_tokens": 130}
+        })
+        .to_string(),
+        json!({
+            "id": "resp-bad-ipv6",
+            "timestamp": "2026-12-07T10:04:00+08:00",
+            "base_url": "http://[invalid",
+            "usage": {"total_tokens": 140}
+        })
+        .to_string(),
+        // Valid official record in the same file MUST still be imported!
+        json!({
+            "id": "resp-valid-after-bad-urls",
+            "timestamp": "2026-12-07T10:05:00+08:00",
+            "provider": "custom",
+            "base_url": "https://api.deepseek.com",
+            "usage": {"prompt_tokens": 200, "completion_tokens": 100, "total_tokens": 300}
+        })
+        .to_string(),
+    ]
+    .join("\n");
+
+    let res =
+        deepseek::import_usage_records(&store, &batch, deepseek::SOURCE_THIRD_PARTY_CLIENT)?;
+    assert_eq!(res.imported, 1);
+    assert_eq!(res.unverifiable, 5);
+    assert_eq!(res.skipped_other_platform, 0);
+    assert_eq!(res.malformed_lines, 0);
+    assert_eq!(res.total_tokens_imported, 300);
+    Ok(())
+}
+
+#[test]
+fn deepseek_import_parses_standard_sse_events_with_id_and_retry_without_false_errors() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let store = Store::open(&dir.path().join("sse_standard.sqlite"))?;
+    store.settings(false, || vec![agent("deepseek", "installed")])?;
+    store.select(vec!["deepseek".into()])?;
+
+    // 1. Exact reported SSE case: valid 450-token event with `id:` and `retry:` control fields ->
+    //    imported = 1, tokens = 450, malformed_lines = 0!
+    let valid_sse = [
+        ": stream connected",
+        "id: evt-450-1",
+        "retry: 3000",
+        "event: message",
+        r#"data: {"id":"chatcmpl-sse-id-retry-450","model":"deepseek-chat","created":1796525000,"usage":{"prompt_tokens":300,"completion_tokens":150,"total_tokens":450}}"#,
+        "",
+        "id: evt-450-done",
+        "data: [DONE]",
+        "",
+    ]
+    .join("\n");
+
+    let res1 =
+        deepseek::import_usage_records(&store, &valid_sse, deepseek::SOURCE_OPEN_PLATFORM_API)?;
+    assert_eq!(res1.imported, 1);
+    assert_eq!(res1.total_tokens_imported, 450);
+    assert_eq!(res1.malformed_lines, 0);
+    assert_eq!(res1.unverifiable, 0);
+    assert_eq!(res1.skipped_other_platform, 0);
+
+    // 2. Multi-line JSON split across consecutive `data:` lines inside one SSE event (with `id:` & `retry:`).
+    let multiline_sse = [
+        "id: evt-ml-1",
+        "retry: 5000",
+        "event: response.completed",
+        "data: {",
+        r#"data:   "response": {"#,
+        r#"data:     "id": "resp-sse-multiline-200","#,
+        r#"data:     "model": "deepseek-reasoner","#,
+        r#"data:     "created_at": 1796525100,"#,
+        r#"data:     "usage": {"input_tokens": 120, "output_tokens": 80, "total_tokens": 200}"#,
+        "data:   }",
+        "data: }",
+        "",
+    ]
+    .join("\n");
+
+    let res2 = deepseek::import_usage_records(
+        &store,
+        &multiline_sse,
+        deepseek::SOURCE_OPEN_PLATFORM_API,
+    )?;
+    assert_eq!(res2.imported, 1);
+    assert_eq!(res2.total_tokens_imported, 200);
+    assert_eq!(res2.malformed_lines, 0);
+    assert_eq!(res2.unverifiable, 0);
+
+    // 3. Truly corrupted SSE data payload alongside valid `id:`/`retry:` MUST still be reported as malformed!
+    let corrupt_sse = [
+        "id: evt-ok",
+        "retry: 3000",
+        r#"data: {"id":"chatcmpl-sse-ok-300","model":"deepseek-chat","created":1796525200,"usage":{"total_tokens":300}}"#,
+        "",
+        "id: evt-bad",
+        "retry: 3000",
+        r#"data: {"id":"chatcmpl-sse-broken""#,
+        "",
+    ]
+    .join("\n");
+    let res3 =
+        deepseek::import_usage_records(&store, &corrupt_sse, deepseek::SOURCE_OPEN_PLATFORM_API)?;
+    assert_eq!(res3.imported, 1);
+    assert_eq!(res3.total_tokens_imported, 300);
+    assert_eq!(res3.malformed_lines, 1);
+
+    // 4. All-corrupt SSE payload still fails with explicit malformed count (not counting `id:`/`retry:`).
+    let only_corrupt_sse = "id: 1\nretry: 3000\ndata: {broken\n";
+    let err = deepseek::import_usage_records(
+        &store,
+        only_corrupt_sse,
+        deepseek::SOURCE_OPEN_PLATFORM_API,
+    )
+    .expect_err("corrupt-only SSE must fail");
+    assert!(
+        err.to_string().contains("格式错误 1 条"),
+        "expected exactly 1 malformed event (excluding id/retry), got: {err}"
+    );
+    Ok(())
+}
