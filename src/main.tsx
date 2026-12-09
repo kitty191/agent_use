@@ -8,7 +8,7 @@ import {
 } from "react";
 import { createRoot } from "react-dom/client";
 import { invoke } from "@tauri-apps/api/core";
-import { HistoryView, type TokenParts } from "./HistoryView";
+import { HistoryView, localDateKey, type TokenParts } from "./HistoryView";
 import "./style.css";
 
 type Agent = {
@@ -154,6 +154,7 @@ type QuotaState = {
   retryAt: number;
 };
 type StatsEntry = {
+  day: string;
   data: DashboardStats | null;
   error: string;
   loading: boolean;
@@ -1364,7 +1365,6 @@ function App() {
   const compactBusyRef = useRef(false);
   const pinBusyRef = useRef(false);
   const copyTimerRef = useRef(0);
-  const lastUsageSigRef = useRef("");
 
   const busy = pending !== "idle";
   const rescanning = pending === "rescan";
@@ -1705,7 +1705,9 @@ function App() {
       if (active) timer = window.setTimeout(run, 1000);
     };
     const onVisible = () => {
-      if (document.visibilityState === "visible") void pollUsageAll();
+      if (document.visibilityState !== "visible") return;
+      setNow(Math.floor(Date.now() / 1000));
+      void pollUsageAll();
     };
     window.addEventListener("focus", onVisible);
     document.addEventListener("visibilitychange", onVisible);
@@ -1949,12 +1951,14 @@ function App() {
       }
       const seq = (statsReqSeqRef.current[tabKey] ?? 0) + 1;
       statsReqSeqRef.current[tabKey] = seq;
+      const day = localDateKey();
       const providerArg = tabKey === "overview" ? null : tabKey;
 
       setStatsByKey((prev) => ({
         ...prev,
         [tabKey]: {
-          data: prev[tabKey]?.data ?? null,
+          day,
+          data: prev[tabKey]?.day === day ? prev[tabKey].data : null,
           error: "",
           loading: true,
         },
@@ -1972,24 +1976,21 @@ function App() {
         if (!matchesTab) return;
         setStatsByKey((prev) => ({
           ...prev,
-          [tabKey]: { data, error: "", loading: false },
+          [tabKey]: { day, data, error: "", loading: false },
         }));
       } catch (e) {
         if (statsReqSeqRef.current[tabKey] !== seq) return;
         setStatsByKey((prev) => ({
           ...prev,
-          [tabKey]: { data: null, error: String(e), loading: false },
+          [tabKey]: { day, data: null, error: String(e), loading: false },
         }));
       }
     },
     [confirmed],
   );
 
-  useEffect(() => {
-    void fetchDashboardStats(activeTab);
-  }, [activeTab, enabledKey, fetchDashboardStats]);
-
-  // Re-fetch active tab dashboard stats whenever live usage numbers change.
+  // The local calendar advances even when no new usage arrives.
+  const dashboardDay = localDateKey(new Date(now * 1000));
   const usageSig = useMemo(
     () =>
       Object.entries(usageMap)
@@ -2000,11 +2001,8 @@ function App() {
   );
 
   useEffect(() => {
-    if (usageSig !== lastUsageSigRef.current) {
-      lastUsageSigRef.current = usageSig;
-      void fetchDashboardStats(activeTab);
-    }
-  }, [usageSig, activeTab, fetchDashboardStats]);
+    void fetchDashboardStats(activeTab);
+  }, [activeTab, enabledKey, usageSig, dashboardDay, fetchDashboardStats]);
 
   const handleManualRefresh = useCallback(async () => {
     await pollUsageAll();
@@ -2293,44 +2291,14 @@ function App() {
     [activeTab, orderedTabs],
   );
 
-  const activeStatsEntry = statsByKey[activeTab] ?? null;
+  const tabStats = statsByKey[activeTab];
+  const activeStatsEntry = tabStats?.day === dashboardDay ? tabStats : null;
   const activeStats = useMemo(() => {
     const d = activeStatsEntry?.data ?? null;
     if (!d) return null;
     if (activeTab === "overview") return d.provider == null ? d : null;
     return d.provider === activeTab ? d : null;
   }, [activeStatsEntry, activeTab]);
-
-  const overviewTodaySummary = useMemo(() => {
-    if (activeTab === "overview" && activeStats) {
-      return describeActivity(
-        activeStats.tokens_1d,
-        activeStats.steps_1d,
-        activeStats.incomplete_steps_1d,
-        activeStats.legacy_steps_1d,
-      );
-    }
-    let sum = 0;
-    let verifiedSteps = 0;
-    let incompleteSteps = 0;
-    let legacySteps = 0;
-    for (const a of chosen) {
-      const u = usageMap[a.id];
-      if (!u) continue;
-      if (u.today != null && u.today_complete_steps > 0) {
-        sum += u.today;
-        verifiedSteps += u.today_complete_steps;
-      }
-      incompleteSteps += u.today_incomplete_steps;
-      legacySteps += u.today_legacy_steps;
-    }
-    return describeActivity(
-      verifiedSteps > 0 ? sum : null,
-      verifiedSteps,
-      incompleteSteps,
-      legacySteps,
-    );
-  }, [activeTab, activeStats, chosen, usageMap]);
 
   // Mini pill ONLY targets enabled agents in the same priority order as homepage tabs.
   const pillTargetAgent = useMemo(() => {
@@ -3213,6 +3181,20 @@ function App() {
               ) : activeTab === "overview" || !activeAgent ? (
                 /* OVERVIEW TAB */
                 (() => {
+                  // Only the backend can deduplicate responses shared by multiple providers.
+                  const pendingLabel = activeStatsEntry?.error ? "统计读取失败" : "正在读取统计";
+                  const overviewTodaySummary = activeStats
+                    ? describeActivity(
+                        activeStats.tokens_1d,
+                        activeStats.steps_1d,
+                        activeStats.incomplete_steps_1d,
+                        activeStats.legacy_steps_1d,
+                      )
+                    : {
+                        ...describeActivity(null, 0, 0, 0),
+                        detail: pendingLabel,
+                        caveatShort: pendingLabel,
+                      };
                   const ov30Inc = (activeStats?.daily_30d ?? []).reduce(
                     (s, p) => s + p.incomplete_steps,
                     0,
@@ -3250,6 +3232,13 @@ function App() {
                       {activeStatsEntry?.error && (
                         <div role="alert" className="obs-alert">
                           <span>统计读取失败：{activeStatsEntry.error}</span>
+                          <button
+                            type="button"
+                            className="mini-action-btn"
+                            onClick={() => void fetchDashboardStats("overview")}
+                          >
+                            重试统计
+                          </button>
                         </div>
                       )}
 
