@@ -6428,3 +6428,50 @@ fn deepseek_import_parses_standard_sse_events_with_id_and_retry_without_false_er
     );
     Ok(())
 }
+
+#[test]
+fn deepseek_import_ignores_extensions_inside_multiline_sse() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let store = Store::open(&dir.path().join("extensions.sqlite"))?;
+    let stream = [
+        "event: response.completed",
+        "id: evt-450",
+        "data: {",
+        "x-trace: trace1",
+        "retry: 3000",
+        "x-flag",
+        r#"data: "model":"deepseek-chat","id":"ext-450","created":1796500000,"usage":{"total_tokens":450}}"#,
+        "",
+    ]
+    .join("\r\n");
+    let result = deepseek::import_usage_records(&store, &stream, deepseek::SOURCE_OPEN_PLATFORM_API)?;
+    assert_eq!(result.imported, 1);
+    assert_eq!(result.total_tokens_imported, 450);
+    assert_eq!(result.malformed_lines, 0);
+    Ok(())
+}
+
+#[test]
+fn deepseek_import_rejects_out_of_range_ports_without_dropping_valid_rows() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let store = Store::open(&dir.path().join("ports.sqlite"))?;
+    let batch = [
+        "https://api.deepseek.com:70000/v1",
+        "api.deepseek.com:65536",
+        "https://api.deepseek.com:65535/v1",
+        "https://api.deepseek.com:443",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(index, url)| json!({
+        "provider": "custom", "base_url": url, "id": format!("port-{index}"),
+        "created": 1796500000, "usage": {"total_tokens": 300}
+    }).to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+    let result = deepseek::import_usage_records(&store, &batch, deepseek::SOURCE_THIRD_PARTY_CLIENT)?;
+    assert_eq!(result.unverifiable, 2);
+    assert_eq!(result.imported, 2);
+    assert_eq!(result.total_tokens_imported, 600);
+    Ok(())
+}

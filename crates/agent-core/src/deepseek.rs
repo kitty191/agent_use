@@ -906,23 +906,26 @@ fn extract_endpoint_host(raw: &str) -> Option<String> {
         .rsplit_once('@')
         .map(|(_, hp)| hp)
         .unwrap_or(authority);
-    let host = if let Some(rest) = host_port.strip_prefix('[') {
+    let (host, port) = if let Some(rest) = host_port.strip_prefix('[') {
         let (ipv6_host, after_bracket) = rest.split_once(']')?;
-        if !after_bracket.is_empty() {
-            let port = after_bracket.strip_prefix(':')?;
-            if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
-                return None;
-            }
-        }
-        ipv6_host
+        ipv6_host.parse::<std::net::Ipv6Addr>().ok()?;
+        let port = if after_bracket.is_empty() {
+            None
+        } else {
+            Some(after_bracket.strip_prefix(':')?)
+        };
+        (ipv6_host, port)
     } else if let Some((h, port)) = host_port.split_once(':') {
-        if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+        (h, Some(port))
+    } else {
+        (host_port, None)
+    };
+    if let Some(port) = port {
+        if !port.bytes().all(|c| c.is_ascii_digit()) {
             return None;
         }
-        h
-    } else {
-        host_port
-    };
+        port.parse::<u16>().ok()?;
+    }
     let host = host.trim_end_matches('.');
     if host.is_empty() {
         None
@@ -1044,36 +1047,17 @@ fn classify_provider_label(lower: &str) -> Option<bool> {
     None
 }
 
-/// Classifies an endpoint/URL hint string in a single pass without mutual recursion:
-/// - URL strings (`*://*`) are parsed strictly as URLs once; unparseable URLs return `None`.
-/// - Bare hostnames are classified strictly by host.
-/// - Non-URL labels fall back directly to leaf `classify_provider_label`.
-fn classify_endpoint_hint(raw: &str) -> Option<bool> {
+/// Provider and endpoint fields may both contain a URL, bare host or label.
+/// Invalid addresses must not fall back to substring matching on the label.
+fn classify_provider_hint(raw: &str) -> Option<bool> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed.contains("://") {
+    if trimmed.contains("://") || trimmed.contains('.') {
         return extract_endpoint_host(trimmed).and_then(|host| classify_url_host(&host));
     }
-    if let Some(host) = extract_endpoint_host(trimmed) {
-        return classify_url_host(&host);
-    }
     classify_provider_label(&trimmed.to_ascii_lowercase())
-}
-
-/// Classifies an explicit provider/vendor hint string in a single pass without mutual recursion:
-/// - URL strings (`*://*`) are parsed strictly as URLs once; unparseable URLs return `None`.
-/// - Non-URL labels use leaf `classify_provider_label`.
-fn classify_provider_name(hint: &str) -> Option<bool> {
-    let lower = hint.trim().to_ascii_lowercase();
-    if lower.is_empty() {
-        return None;
-    }
-    if lower.contains("://") {
-        return extract_endpoint_host(&lower).and_then(|host| classify_url_host(&host));
-    }
-    classify_provider_label(&lower)
 }
 
 fn collect_nonempty_strs<'a>(
@@ -1136,14 +1120,14 @@ impl AttributionSignals {
             }
         }
         for p in collect_nonempty_strs(obj, inner, PROVIDER_KEYS) {
-            match classify_provider_name(p) {
+            match classify_provider_hint(p) {
                 Some(true) => sig.has_deepseek_provider = true,
                 Some(false) => sig.has_other_provider = true,
                 None => {}
             }
         }
         for u in collect_nonempty_strs(obj, inner, ENDPOINT_KEYS) {
-            match classify_endpoint_hint(u) {
+            match classify_provider_hint(u) {
                 Some(true) => sig.has_deepseek_endpoint = true,
                 Some(false) => sig.has_other_endpoint = true,
                 None => {}
@@ -1699,32 +1683,16 @@ fn parse_sse_values(trimmed: &str) -> (Vec<Value>, usize) {
             current_event = Some(rest.trim().to_string());
             continue;
         }
-        // SSE `id` control field (per W3C SSE spec: any value without NUL)
-        if s == "id" {
-            continue;
-        }
-        if let Some(rest) = s.strip_prefix("id:") {
-            if !rest.contains('\0') {
-                continue;
-            }
-            malformed_lines += 1;
-            continue;
-        }
-        // SSE `retry` control field (per W3C SSE spec: ASCII digits in milliseconds)
-        if let Some(rest) = s.strip_prefix("retry:") {
-            let val = rest.trim();
-            if !val.is_empty() && val.chars().all(|c| c.is_ascii_digit()) {
-                continue;
-            }
-            malformed_lines += 1;
-            continue;
-        }
-
-        // Unrecognized non-SSE line: flush any pending SSE event first, then check if it's a JSON object or malformed.
-        flush_sse_event(&mut data_lines, &mut current_event, &mut out, &mut malformed_lines);
+        // Mixed exports can contain standalone JSONL records. Ignore SSE metadata
+        // (id, retry and extension fields) without splitting the current event.
         match serde_json::from_str::<Value>(s) {
-            Ok(val) if val.is_object() => out.push(val),
-            _ => malformed_lines += 1,
+            Ok(val) if val.is_object() => {
+                flush_sse_event(&mut data_lines, &mut current_event, &mut out, &mut malformed_lines);
+                out.push(val);
+            }
+            Ok(_) => malformed_lines += 1,
+            Err(_) if s.starts_with(['{', '[']) => malformed_lines += 1,
+            Err(_) => continue,
         }
     }
 
