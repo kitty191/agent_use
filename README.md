@@ -4,7 +4,16 @@
 
 - 完整产品与验收规格书：[docs/architecture_plan.md](docs/architecture_plan.md)
 
-## macOS 桌面原型
+## macOS 桌面版 v0.2.0
+
+点击菜单栏的柱状图标，可查看各额度窗口的剩余值、重置倒计时、DeepSeek 余额，以及已启用平台去重后的今日和本月 Token。本月从本地当月 1 日算起。点关闭按钮后应用在后台继续采集，点击菜单栏的「打开主窗口」可恢复，按 `⌘Q` 或点击「退出」结束进程。
+
+在「平台与设置」中展开以下选项，修改即时生效。
+
+- **菜单栏与后台运行** 可调整显示顺序、平台、倒计时和今日 Token，支持仅显示图标。小窗沿用主窗口的额度选择和采集结果。隐藏 Dock 图标和登录时启动默认关闭，登录项需要 macOS 13 或更高版本。
+- **桌面通知与免打扰** 默认关闭。启用后可配置剩余 20% 和 10% 两档预警、耗尽、确认重置恢复、DeepSeek 人民币余额低于 10 元、连续 3 次查询失败提醒。支持跨午夜免打扰。缓存快照和重置倒计时归零不会触发额度恢复提醒。
+
+### 开发与打包
 
 在安装了 Rust 稳定版、Node.js 22.12 或更高版本以及 Xcode Command Line Tools 的 Mac 上，从仓库根目录运行：
 
@@ -54,7 +63,7 @@ AGENT_USE_DATA_DIR="$TMP_DIR" "target/release/bundle/macos/Agent Use.app/Content
 - **总览**：只汇总已启用的平台。同一响应经 Codex 或 Claude Code 记录后又从 DeepSeek 导入，合计只计一次。统计读取失败时显示「—」，可点击「重试统计」。今日按本地日期计算，近 30 天包含今天和此前 29 天，跨日自动更新。
 - **历史用量统计**：点击「历史明细」直接查询 SQLite，每页聚焦单个自然周期并随粒度翻页：按日查看单天、按周看该自然周（周一起算）与逐日明细、按月看该自然月与逐日明细、按年看该自然年与逐月明细；支持按平台筛选、单独标注该平台最早记录，本周/本月/今年均统计至本地今天，过去周期按完整自然周期汇总；同时支持已停用平台历史回看与实时只读刷新，区分「无已记录用量」「明确为 0」「用量不完整」「旧版记录值」。
 
-核心验证可运行 `cargo test -p agent-core` 和 `python3 scripts/test_phase0_snapshot.py`。macOS 官方重置时间已核对至分钟，一次跨终端真机验收中，19,618 Token 只计一次，前台界面更新延迟上界为 538 ms；独立应用包与 Antigravity 核验结果见 [docs/phase0_verification_report.md](docs/phase0_verification_report.md)。
+核心验证可运行 `cargo test --workspace`、`python3 scripts/test_phase0_snapshot.py` 和 `node --experimental-strip-types --test scripts/test_alerts.mjs`。macOS 官方重置时间已核对至分钟，一次跨终端真机验收中，19,618 Token 只计一次，前台界面更新延迟上界为 538 ms；独立应用包与 Antigravity 核验结果见 [docs/phase0_verification_report.md](docs/phase0_verification_report.md)。
 
 ### 真机验证跨终端更新
 

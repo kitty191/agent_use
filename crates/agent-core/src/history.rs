@@ -837,6 +837,7 @@ pub struct DashboardStats {
     pub steps_1d: i64,
     pub incomplete_steps_1d: i64,
     pub legacy_steps_1d: i64,
+    pub tokens_month: Option<i64>,
     pub tokens_30d: Option<i64>,
     pub steps_30d: i64,
     pub tokens_total: Option<i64>,
@@ -978,9 +979,16 @@ pub fn dashboard_stats_with_tz<Tz: TimeZone>(
         legacy_steps: acc.legacy_steps,
     };
 
+    let month_start = today - Duration::days(i64::from(today.day0()));
+    let mut tokens_month: Option<i64> = None;
     let mut daily_30d = Vec::with_capacity(30);
     let mut heatmap = Vec::with_capacity((heatmap_weeks * 7) as usize);
     for (spec, acc) in specs.iter().zip(per_day.iter()) {
+        if spec.start_date >= month_start && spec.start_date <= today {
+            if let Some(tokens) = acc.verified_tokens() {
+                tokens_month = Some(tokens_month.unwrap_or(0).saturating_add(tokens));
+            }
+        }
         if spec.start_date >= day30_start && spec.start_date <= today {
             daily_30d.push(make_point(spec, acc));
         }
@@ -995,6 +1003,7 @@ pub fn dashboard_stats_with_tz<Tz: TimeZone>(
         steps_1d: acc_1d.verified_steps,
         incomplete_steps_1d: acc_1d.incomplete_steps,
         legacy_steps_1d: acc_1d.legacy_steps,
+        tokens_month,
         tokens_30d: acc_30d.verified_tokens(),
         steps_30d: acc_30d.verified_steps,
         tokens_total: acc_total.verified_tokens(),
@@ -1182,6 +1191,7 @@ mod tests {
         let overview = dashboard_stats_with_tz(&store, None, today, &tz)?;
         assert_eq!(overview.tokens_1d, Some(2000));
         assert_eq!(overview.steps_1d, 2);
+        assert_eq!(overview.tokens_month, Some(2000));
         assert_eq!(overview.tokens_30d, Some(5400));
         assert_eq!(overview.steps_30d, 3);
         assert_eq!(overview.tokens_total, Some(10400));

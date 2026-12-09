@@ -9,6 +9,7 @@ import {
 import { createRoot } from "react-dom/client";
 import { invoke } from "@tauri-apps/api/core";
 import { HistoryView, localDateKey, type TokenParts } from "./HistoryView";
+import { DesktopSettings, desktopAvailable, menuOrder, useDesktop } from "./DesktopSettings";
 import "./style.css";
 
 type Agent = {
@@ -135,6 +136,7 @@ type DashboardStats = {
   steps_1d: number;
   incomplete_steps_1d: number;
   legacy_steps_1d: number;
+  tokens_month: number | null;
   tokens_30d: number | null;
   steps_30d: number;
   tokens_total: number | null;
@@ -1300,7 +1302,69 @@ function ActivityHeatmap({
   );
 }
 
+function menuSnapshot(
+  agents: Agent[],
+  options: ReturnType<typeof useDesktop>["options"],
+  quotas: Record<string, QuotaState>,
+  usage: Record<string, Usage>,
+  selected: Record<string, string>,
+  stats: DashboardStats | null,
+  now: number,
+) {
+  const title: string[] = [];
+  const visible = menuOrder(agents, options.order).filter(a => !options.hidden.includes(a.id));
+  const groups = visible.map(agent => {
+    const id = agent.id;
+    const state = agent.status === "history" ? undefined : quotas[id];
+    const quota = state?.quota ?? null;
+    const windows = quota?.windows ?? [];
+    const selectedWindow = resolveSelectedWindow(windows, selected[id]);
+    const cached = quota && (!state?.fresh || state.err);
+    const name = shortName(agent);
+    const rows: { name: string; value: string; reset?: string; percent?: number | null }[] = [];
+    let value = "—";
+    let note = state?.err ? "查询失败" : "";
+    if (cached) note = state?.err ? "查询失败 · 上次数据" : "上次数据";
+    else if (state?.busy) note = "更新中…";
+    if (id === "deepseek") {
+      const balance = describeDeepSeekBalance(quota);
+      if (balance.hasBalance) value = balance.compactJoined;
+      if (!cached && balance.apiAvailable === false) note = "API 不可调用";
+      for (const b of balance.balances) {
+        rows.push({ name: b.currency + " 剩余金额", value: formatCurrencyAmount(b.currency, b.total_balance) });
+      }
+      if (!rows.length) rows.push({ name: "剩余金额", value: "—" });
+    } else if (windows.length) {
+      for (const w of windows) {
+        const desc = describeWindowValue(w);
+        const reset = w.reset && !w.disabled ? formatResetShort(w.reset - now) : "";
+        const amount = w.disabled ? "已停用" : desc.compactValue;
+        rows.push({ name: windowTitle(w), value: amount, reset, percent: w.disabled ? null : desc.remPct });
+        if (w === selectedWindow) value = amount + (options.title === "reset" && reset ? " " + reset : "");
+      }
+    } else {
+      const u = usage[id];
+      const tokens = u ? describeActivity(u.today, u.today_complete_steps,
+        u.today_incomplete_steps, u.today_legacy_steps).compact : "—";
+      rows.push({ name: "今日 Token", value: tokens });
+      if (supportsQuota(id)) note ||= "暂无额度";
+      else value = tokens;
+    }
+    title.push((id === "antigravity" ? "AG" : name) + " " + (cached ? "上次 " : "") + value);
+    return { name, note, rows };
+  });
+  const today = formatCompactTokens(stats?.tokens_1d);
+  if (options.today) title.push("今日 " + today);
+  return JSON.stringify({
+    title: options.title === "icon" ? "" : title.join("  ·  "),
+    groups, today, month: formatCompactTokens(stats?.tokens_month),
+    busy: agents.some(a => quotas[a.id]?.busy),
+  });
+}
+
 function App() {
+  const desktop = useDesktop();
+  const { checkAlerts } = desktop;
   const [settings, setSettings] = useState<Settings | null>(null);
   const [pageView, setPageView] = useState<PageView>("dashboard");
   const [activeTab, setActiveTab] = useState<string>("overview");
@@ -1720,6 +1784,24 @@ function App() {
     };
   }, [confirmed, enabledKey, pollUsageAll]);
 
+  const reportQuota = useCallback((id: string, failures: number, result?: QuotaRefreshResult) => {
+    const q = result?.quota;
+    const yuan = q?.balances?.find(b => ["CNY", "RMB"].includes(b.currency.toUpperCase()));
+    checkAlerts(id, {
+      provider: SHORT_NAME[id] ?? id,
+      account: q?.account_id || q?.account || id,
+      failures,
+      live: Boolean(result?.fresh && q && q.source_kind === "live_query"),
+      yuan: yuan ? Number(yuan.total_balance) : undefined,
+      windows: (q?.windows ?? []).flatMap(w => {
+        const percent = windowRemainingPercent(w);
+        return w.disabled || percent == null ? [] : [
+          { key: windowStableKey(w), title: windowTitle(w), percent, reset: w.reset },
+        ];
+      }),
+    });
+  }, [checkAlerts]);
+
   const refreshProviderQuota = useCallback(
     async (id: string, trigger: "manual" | "auto" = "manual") => {
       if (!supportsQuota(id)) return false;
@@ -1766,6 +1848,7 @@ function App() {
             res.retry_after_secs ?? (isRateLimited ? 300 : 120);
           const failures = (autoFailCountRef.current[id] ?? 0) + 1;
           autoFailCountRef.current[id] = failures;
+          reportQuota(id, failures);
           const backoffMs = Math.min(
             30 * 60_000,
             baseSecs * 1000 * Math.pow(2, Math.min(failures - 1, 4)),
@@ -1793,6 +1876,7 @@ function App() {
         quotaRetryAtRef.current[id] = 0;
         autoBackoffUntilRef.current[id] = 0;
         autoFailCountRef.current[id] = 0;
+        reportQuota(id, 0, res);
         setQuotaMap((prev) => ({
           ...prev,
           [id]: {
@@ -1816,6 +1900,7 @@ function App() {
         const isRateLimited = msg.includes("限流") || msg.includes("429");
         const failures = (autoFailCountRef.current[id] ?? 0) + 1;
         autoFailCountRef.current[id] = failures;
+        reportQuota(id, failures);
         const baseMs = isRateLimited ? 300_000 : 120_000;
         const backoffMs = Math.min(
           30 * 60_000,
@@ -1844,7 +1929,7 @@ function App() {
         }
       }
     },
-    [],
+    [reportQuota],
   );
 
   // Load cached quotas and poll enabled quota providers:
@@ -1874,7 +1959,7 @@ function App() {
           setQuotaMap((prev) => {
             const existing = prev[agent.id];
             // Never clobber an already-loaded/fresh response from a concurrent key-switch refresh with null.
-            if (cached == null && existing?.quota != null) {
+            if (existing?.fresh || (cached == null && existing?.quota != null)) {
               return prev;
             }
             return {
@@ -2002,16 +2087,16 @@ function App() {
 
   useEffect(() => {
     void fetchDashboardStats(activeTab);
+    if (desktopAvailable && activeTab !== "overview") void fetchDashboardStats("overview");
   }, [activeTab, enabledKey, usageSig, dashboardDay, fetchDashboardStats]);
 
-  const handleManualRefresh = useCallback(async () => {
+  const handleManualRefresh = useCallback(async (all = false, trigger: "manual" | "auto" = "manual") => {
     await pollUsageAll();
-    if (activeTab === "overview") {
-      const enabledQuotaIds = (settings?.enabled ?? []).filter((id) =>
-        supportsQuota(id),
-      );
+    if (all || activeTab === "overview") {
+      const enabledQuotaIds = chosen.filter(a => a.status !== "history" && supportsQuota(a.id)
+        && (a.id !== "deepseek" || deepseekConfigured)).map(a => a.id);
       await Promise.all(
-        enabledQuotaIds.map((id) => refreshProviderQuota(id, "manual")),
+        enabledQuotaIds.map((id) => refreshProviderQuota(id, trigger)),
       );
     } else if (
       supportsQuota(activeTab) &&
@@ -2020,12 +2105,14 @@ function App() {
       await refreshProviderQuota(activeTab, "manual");
     }
     await fetchDashboardStats(activeTab);
+    if (all && activeTab !== "overview") await fetchDashboardStats("overview");
   }, [
     activeTab,
+    chosen,
+    deepseekConfigured,
     fetchDashboardStats,
     pollUsageAll,
     refreshProviderQuota,
-    settings,
   ]);
 
   const copyBridgeText = useCallback(async (key: string, text: string) => {
@@ -2071,6 +2158,7 @@ function App() {
   }
 
   const clearDeepSeekQuotaClientState = useCallback(() => {
+    localStorage.removeItem("agent-use-alerts:deepseek");
     providerEpochRef.current.deepseek =
       (providerEpochRef.current.deepseek ?? 0) + 1;
     quotaInFlightRef.current.deepseek = false;
@@ -2299,6 +2387,42 @@ function App() {
     if (activeTab === "overview") return d.provider == null ? d : null;
     return d.provider === activeTab ? d : null;
   }, [activeStatsEntry, activeTab]);
+
+  const overview = statsByKey.overview;
+  const menuPayload = desktopAvailable ? menuSnapshot(
+    confirmed ? orderedTabs : [], desktop.options, quotaMap, usageMap, selectedWindowKeyByProvider,
+    overview?.day === dashboardDay ? overview.data : null, now,
+  ) : "";
+  useEffect(() => {
+    if (menuPayload) void invoke("update_menu", { payload: menuPayload }).catch(e => setError(String(e)));
+  }, [menuPayload]);
+
+  useEffect(() => {
+    if (!desktopAvailable) return;
+    const onAction = (event: Event) => {
+      const action = (event as CustomEvent<string>).detail;
+      if (action === "refresh" || action === "wake") {
+        setNow(Math.floor(Date.now() / 1000));
+        if (confirmed) void handleManualRefresh(true, action === "wake" ? "auto" : "manual");
+        return;
+      }
+      if (compact) void toggleCompact();
+      if (busy || !settings) return;
+      if (action === "settings" && pageView !== "settings") {
+        if (pageView !== "history" || historyOrigin.view !== "settings") {
+          setSettingsOrigin({ tab: activeTab });
+          setDraft(settings.enabled);
+        }
+        setPageView("settings");
+      } else if (action === "history" && confirmed && pageView !== "history") {
+        setHistoryOrigin(pageView === "settings" ? { view: "settings" } : { view: "dashboard", tab: activeTab });
+        setHistoryProvider(null);
+        setPageView("history");
+      }
+    };
+    window.addEventListener("agent-menu", onAction);
+    return () => window.removeEventListener("agent-menu", onAction);
+  }, [activeTab, busy, compact, confirmed, handleManualRefresh, historyOrigin, pageView, settings, toggleCompact]);
 
   // Mini pill ONLY targets enabled agents in the same priority order as homepage tabs.
   const pillTargetAgent = useMemo(() => {
@@ -2676,8 +2800,8 @@ function App() {
               type="button"
               className="circle-btn circle-btn-close"
               onClick={handleCloseWindow}
-              title="关闭窗口"
-              aria-label="关闭窗口"
+              title={desktopAvailable ? "隐藏到菜单栏（⌘Q 退出）" : "关闭窗口"}
+              aria-label={desktopAvailable ? "隐藏到菜单栏" : "关闭窗口"}
             >
               <CloseIcon />
             </button>
@@ -3048,6 +3172,8 @@ function App() {
                   </div>
                 </details>
               )}
+
+              {desktopAvailable && <DesktopSettings desktop={desktop} agents={orderedTabs} />}
 
               {/* Appearance Selector */}
               <div className="settings-subblock">

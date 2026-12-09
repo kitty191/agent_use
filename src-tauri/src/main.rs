@@ -1,4 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#[cfg(target_os = "macos")]
+mod desktop;
+
 use agent_core::{
     deepseek, discovery, history, quota,
     store::{Settings, Store},
@@ -417,6 +420,8 @@ fn close_window(window: tauri::Window) -> Result<(), String> {
 fn main() {
     tauri::Builder::default()
         .setup(|app| {
+            #[cfg(target_os = "macos")]
+            desktop::install(app.handle());
             let startup_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
             let path = std::env::var_os("AGENT_USE_DATA_DIR")
                 .filter(|v| !v.is_empty())
@@ -446,6 +451,14 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            #[cfg(target_os = "macos")]
+            desktop::update_menu,
+            #[cfg(target_os = "macos")]
+            desktop::login_item,
+            #[cfg(target_os = "macos")]
+            desktop::desktop_notification,
+            #[cfg(target_os = "macos")]
+            desktop::dock_visibility,
             load_settings,
             save_selection,
             deepseek_status,
@@ -466,6 +479,20 @@ fn main() {
             start_window_drag,
             close_window
         ])
-        .run(tauri::generate_context!())
-        .expect("启动 Agent Use 失败");
+        .on_window_event(|window, event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main" && window.hide().is_ok() {
+                    api.prevent_close();
+                }
+            }
+        })
+        .build(tauri::generate_context!())
+        .expect("启动 Agent Use 失败")
+        .run(|app, event| {
+            #[cfg(target_os = "macos")]
+            if matches!(event, tauri::RunEvent::Reopen { .. }) {
+                desktop::show_main(app);
+            }
+        });
 }

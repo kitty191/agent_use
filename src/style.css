@@ -2531,3 +2531,49 @@ p {
     grid-template-columns: 1fr;
   }
 }
+
+.desktop-options {
+  font-size: 13px;
+}
+.desktop-options p {
+  margin: 10px 0 4px;
+  line-height: 1.6;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.desktop-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 40px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.desktop-line:last-child {
+  border-bottom: none;
+}
+.desktop-line input[type="number"],
+.desktop-line input[type="time"],
+.desktop-line select {
+  background: var(--subcard-bg);
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  color: var(--text-primary);
+  font: inherit;
+  padding: 4px 8px;
+}
+.desktop-line input[type="number"] {
+  width: 88px;
+  text-align: right;
+}
+.desktop-line input[type="checkbox"] {
+  accent-color: #12bc64;
+}
+.desktop-line .mini-action-btn {
+  padding: 4px 9px;
+  margin-left: 5px;
+}
+.desktop-line .obs-switch:focus-within {
+  outline: 2px solid var(--accent);
+  border-radius: 999px;
+}

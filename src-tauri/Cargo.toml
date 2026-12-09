@@ -1,6 +1,6 @@
 [package]
 name = "agent-use"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 
 [dependencies]
@@ -9,6 +9,7 @@ tauri = { version = "2", features = ["macos-private-api"] }
 
 
 [build-dependencies]
+cc = "1"
 tauri-build = { version = "2", features = [] }
 
 [features]
