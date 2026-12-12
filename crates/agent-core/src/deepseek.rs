@@ -778,6 +778,32 @@ fn nonneg_i64(obj: &serde_json::Map<String, Value>, key: &str) -> Option<i64> {
 /// `reasoning_tokens` is already included in `completion_tokens`/`output_tokens`).
 fn extract_usage_tokens(usage: &Value) -> Option<(i64, Option<i64>, Option<i64>, Option<i64>)> {
     let u = usage.as_object()?;
+    // A malformed counter must not disappear into a fallback total.
+    for key in [
+        "total_tokens",
+        "prompt_tokens",
+        "completion_tokens",
+        "input_tokens",
+        "output_tokens",
+        "prompt_cache_hit_tokens",
+        "prompt_cache_miss_tokens",
+        "cached_input_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+    ] {
+        if u.get(key)
+            .is_some_and(|v| !v.is_null() && v.as_i64().is_none_or(|n| n < 0))
+        {
+            return None;
+        }
+    }
+    for details in ["prompt_tokens_details", "input_tokens_details"] {
+        if let Some(v) = u.get(details).and_then(|v| v.get("cached_tokens")) {
+            if !v.is_null() && v.as_i64().is_none_or(|n| n < 0) {
+                return None;
+            }
+        }
+    }
 
     let prompt_tokens = nonneg_i64(u, "prompt_tokens");
     let completion_tokens = nonneg_i64(u, "completion_tokens");
@@ -801,12 +827,13 @@ fn extract_usage_tokens(usage: &Value) -> Option<(i64, Option<i64>, Option<i64>,
     let cache_create_anthropic = nonneg_i64(u, "cache_creation_input_tokens");
     let cache_read_anthropic = nonneg_i64(u, "cache_read_input_tokens");
 
-    let effective_input = prompt_tokens
-        .or(input_tokens)
-        .or_else(|| match (cache_hit, cache_miss) {
-            (Some(h), Some(m)) => h.checked_add(m),
-            _ => None,
-        });
+    let effective_input =
+        prompt_tokens
+            .or(input_tokens)
+            .or_else(|| match (cache_hit, cache_miss) {
+                (Some(h), Some(m)) => h.checked_add(m),
+                _ => None,
+            });
     let effective_output = completion_tokens.or(output_tokens);
 
     // Priority 1: Always trust official `total_tokens` when present.
@@ -1233,37 +1260,41 @@ fn detect_is_final(
         let lower = st.to_ascii_lowercase();
         if matches!(
             lower.as_str(),
-            "in_progress" | "streaming" | "partial" | "queued" | "running" | "pending" | "incomplete"
+            "in_progress"
+                | "streaming"
+                | "partial"
+                | "queued"
+                | "running"
+                | "pending"
+                | "incomplete"
         ) {
             return false;
         }
-        if matches!(lower.as_str(), "completed" | "done" | "finished" | "succeeded") {
+        if matches!(
+            lower.as_str(),
+            "completed" | "done" | "finished" | "succeeded"
+        ) {
             return true;
         }
     }
 
-    // 4. Chat Completions chunk (`object == "chat.completion.chunk"`):
-    // DeepSeek/OpenAI official final usage chunk sends `choices: []` or a non-null `finish_reason`.
-    // In-progress chunks have non-empty `choices` where every `finish_reason` is null/missing.
+    // Usage-only terminal chunks have an explicit empty list. Every choice in
+    // a nonempty chunk must have finished. Missing or malformed choices are pending.
     let object_kind = first_nonempty_str(obj, inner, &["object"]).unwrap_or("");
     if object_kind.eq_ignore_ascii_case("chat.completion.chunk") {
-        if let Some(choices) = obj
+        let Some(choices) = obj
             .get("choices")
             .or_else(|| inner.and_then(|r| r.get("choices")))
-            .and_then(|v| v.as_array())
-        {
-            if !choices.is_empty() {
-                let any_finished = choices.iter().any(|c| {
-                    c.as_object()
-                        .and_then(|co| co.get("finish_reason"))
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .is_some_and(|s| !s.is_empty())
-                });
-                return any_finished;
-            }
-        }
-        return true;
+            .and_then(Value::as_array)
+        else {
+            return false;
+        };
+        return choices.iter().all(|choice| {
+            choice
+                .get("finish_reason")
+                .and_then(Value::as_str)
+                .is_some_and(|reason| !reason.trim().is_empty())
+        });
     }
 
     true
@@ -1484,15 +1515,18 @@ fn parse_single_event(
         return EventParseOutcome::Unverifiable;
     };
 
-    let Some(response_id) = obj
-        .get("response_id")
-        .or_else(|| obj.get("id"))
-        .or_else(|| inner_resp.and_then(|r| r.get("id")))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-    else {
+    // An envelope's id identifies the event, not the response it carries.
+    let explicit = first_nonempty_str(obj, inner_resp, &["response_id"]);
+    let nested = inner_resp.and_then(|r| first_nonempty_str(r, None, &["id"]));
+    if matches!((explicit, nested), (Some(a), Some(b)) if a != b) {
+        return EventParseOutcome::Unverifiable;
+    }
+    let root_id = if inner_resp.is_none() {
+        first_nonempty_str(obj, None, &["id"])
+    } else {
+        None
+    };
+    let Some(response_id) = explicit.or(nested).or(root_id).map(String::from) else {
         return EventParseOutcome::Unverifiable;
     };
 
@@ -1789,6 +1823,22 @@ fn should_replace_stream_record(
 /// third-party/mixed records as unverifiable, counting malformed JSONL lines explicitly,
 /// and collapsing streaming chunks with identical `response_id` down to the final usage record.
 pub fn parse_usage_batch(content: &str, default_source: &str) -> Result<ParsedUsageBatch> {
+    parse_batch(content, default_source, &mut ImportEvidence::default())
+}
+
+// Pre-v8 rows didn't retain the event envelope or stream markers. Only an
+// accepted source record can supply the missing evidence on re-import.
+#[derive(Default)]
+struct ImportEvidence {
+    envelopes: Vec<(String, ParsedDeepSeekRecord)>,
+    final_chunks: std::collections::HashSet<String>,
+}
+
+fn parse_batch(
+    content: &str,
+    default_source: &str,
+    evidence: &mut ImportEvidence,
+) -> Result<ParsedUsageBatch> {
     let (raw_values, malformed_lines) = collect_raw_values(content)?;
     let batch_has_other_platform = raw_values.iter().any(event_looks_other_platform);
 
@@ -1800,6 +1850,25 @@ pub fn parse_usage_batch(content: &str, default_source: &str) -> Result<ParsedUs
     for val in &raw_values {
         match parse_single_event(val, default_source, batch_has_other_platform) {
             EventParseOutcome::Accepted(rec) => {
+                if val["response"].is_object() && val.get("response_id").is_none() {
+                    if let Some(id) = val["id"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty() && *id != rec.response_id)
+                    {
+                        evidence.envelopes.push((id.to_owned(), rec.clone()));
+                    }
+                }
+                if rec.is_final
+                    && val["object"]
+                        .as_str()
+                        .or_else(|| val["response"]["object"].as_str())
+                        .is_some_and(|kind| {
+                            kind.trim().eq_ignore_ascii_case("chat.completion.chunk")
+                        })
+                {
+                    evidence.final_chunks.insert(rec.response_id.clone());
+                }
                 if !by_response.contains_key(&rec.response_id) {
                     order.push(rec.response_id.clone());
                 }
@@ -1849,7 +1918,8 @@ pub fn import_usage_records(
     content: &str,
     default_source: &str,
 ) -> Result<DeepSeekImportResult> {
-    let batch = parse_usage_batch(content, default_source)?;
+    let mut evidence = ImportEvidence::default();
+    let batch = parse_batch(content, default_source, &mut evidence)?;
     let mut db = store.connect()?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
@@ -1860,163 +1930,111 @@ pub fn import_usage_records(
     let mut cross_client_overlaps = 0usize;
     let mut total_tokens_imported = 0i64;
 
+    // Only replace exact copies produced by the old envelope parser. The
+    // canonical record is written below in the same transaction.
+    for (event_id, rec) in evidence.envelopes {
+        let removed = tx.execute(
+            "DELETE FROM usage WHERE provider='deepseek' AND deepseek_checked=0
+             AND response=?1 AND session=?2 AND at_ns=?3 AND tokens=?4 AND source_label=?5
+             AND input_tokens IS ?6 AND cache_read_tokens IS ?7 AND output_tokens IS ?8
+             AND complete=?9 AND legacy=0",
+            params![
+                event_id,
+                rec.session,
+                rec.at_ns,
+                rec.tokens,
+                rec.source_code,
+                rec.input,
+                rec.cache_read,
+                rec.output,
+                rec.is_final
+            ],
+        )?;
+        if removed > 0 && rec.is_final {
+            total_tokens_imported = total_tokens_imported.saturating_sub(rec.tokens);
+        }
+    }
+
     for rec in batch.records {
-        let existing: Option<(i64, i64, i64)> = tx
+        let existing: Option<(i64, bool, bool, i64)> = tx
             .query_row(
-                "SELECT rowid, tokens, complete
-                 FROM usage
+                "SELECT tokens, complete, deepseek_checked, COALESCE(at_ns, at * 1000000000) FROM usage
                  WHERE provider='deepseek' AND response=?1
-                 ORDER BY complete DESC, tokens DESC
-                 LIMIT 1",
+                 ORDER BY complete DESC, tokens DESC LIMIT 1",
                 [&rec.response_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
 
-        match existing {
-            None => {
-                if rec.is_final {
-                    let exists_other_client: bool = tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM usage WHERE provider IN ('codex', 'claude') AND response=?1)",
-                        [&rec.response_id],
-                        |r| r.get(0),
-                    )?;
-                    if exists_other_client {
-                        cross_client_overlaps += 1;
-                    }
-                    tx.execute(
-                        "INSERT INTO usage(
-                            provider, session, response, at, tokens, at_ns, complete,
-                            input_tokens, cache_read_tokens, output_tokens, legacy,
-                            input_at_ns, cache_read_at_ns, output_at_ns, source_label
-                         ) VALUES('deepseek', ?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8, 0, ?5, ?5, ?5, ?9)",
-                        params![
-                            rec.session,
-                            rec.response_id,
-                            rec.at,
-                            rec.tokens,
-                            rec.at_ns,
-                            rec.input,
-                            rec.cache_read,
-                            rec.output,
-                            rec.source_code
-                        ],
-                    )?;
-                    imported += 1;
-                    total_tokens_imported = total_tokens_imported.saturating_add(rec.tokens);
-                } else {
-                    // Store streaming in-progress record with complete=0 so verified totals never count intermediate chunks.
-                    tx.execute(
-                        "INSERT INTO usage(
-                            provider, session, response, at, tokens, at_ns, complete,
-                            input_tokens, cache_read_tokens, output_tokens, legacy,
-                            input_at_ns, cache_read_at_ns, output_at_ns, source_label
-                         ) VALUES('deepseek', ?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, 0, ?5, ?5, ?5, ?9)",
-                        params![
-                            rec.session,
-                            rec.response_id,
-                            rec.at,
-                            rec.tokens,
-                            rec.at_ns,
-                            rec.input,
-                            rec.cache_read,
-                            rec.output,
-                            rec.source_code
-                        ],
-                    )?;
-                    in_progress += 1;
-                }
+        let mut prior_verified = 0;
+        if let Some((tokens, complete, checked, at_ns)) = existing {
+            let upgrade = rec.is_final && !complete;
+            let larger = rec.is_final == complete && rec.tokens > tokens;
+            // A confirmed final chunk may be smaller than a previously
+            // misclassified partial, even when both have the same timestamp.
+            let correct_old_chunk = !checked
+                && complete
+                && rec.is_final
+                && rec.at_ns >= at_ns
+                && evidence.final_chunks.contains(&rec.response_id);
+            if correct_old_chunk && rec.tokens == tokens {
+                // Confirming an unchanged total must not discard its breakdown
+                // or allow a later replay to lower the verified amount.
+                tx.execute(
+                    "UPDATE usage SET deepseek_checked=1 WHERE provider='deepseek' AND response=?1",
+                    [&rec.response_id],
+                )?;
             }
-            Some((rowid, ex_tokens, ex_complete)) => {
-                if rec.is_final && ex_complete == 0 {
-                    // Upgrade pending in-progress chunk to verified final usage (1 single row).
-                    let exists_other_client: bool = tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM usage WHERE provider IN ('codex', 'claude') AND response=?1)",
-                        [&rec.response_id],
-                        |r| r.get(0),
-                    )?;
-                    if exists_other_client {
-                        cross_client_overlaps += 1;
-                    }
-                    tx.execute(
-                        "DELETE FROM usage WHERE provider='deepseek' AND response=?1 AND rowid!=?2",
-                        params![rec.response_id, rowid],
-                    )?;
-                    tx.execute(
-                        "UPDATE usage
-                         SET session=?1, at=?2, tokens=?3, at_ns=?4, complete=1,
-                             input_tokens=?5, cache_read_tokens=?6, output_tokens=?7,
-                             legacy=0, input_at_ns=?4, cache_read_at_ns=?4, output_at_ns=?4,
-                             source_label=?8
-                         WHERE rowid=?9",
-                        params![
-                            rec.session,
-                            rec.at,
-                            rec.tokens,
-                            rec.at_ns,
-                            rec.input,
-                            rec.cache_read,
-                            rec.output,
-                            rec.source_code,
-                            rowid
-                        ],
-                    )?;
-                    updated += 1;
-                    total_tokens_imported = total_tokens_imported.saturating_add(rec.tokens);
-                } else if rec.is_final && ex_complete == 1 && rec.tokens > ex_tokens {
-                    // Correct legacy/intermediate already-stored row when a higher final usage record arrives.
-                    tx.execute(
-                        "DELETE FROM usage WHERE provider='deepseek' AND response=?1 AND rowid!=?2",
-                        params![rec.response_id, rowid],
-                    )?;
-                    tx.execute(
-                        "UPDATE usage
-                         SET session=?1, at=?2, tokens=?3, at_ns=?4, complete=1,
-                             input_tokens=?5, cache_read_tokens=?6, output_tokens=?7,
-                             legacy=0, input_at_ns=?4, cache_read_at_ns=?4, output_at_ns=?4,
-                             source_label=?8
-                         WHERE rowid=?9",
-                        params![
-                            rec.session,
-                            rec.at,
-                            rec.tokens,
-                            rec.at_ns,
-                            rec.input,
-                            rec.cache_read,
-                            rec.output,
-                            rec.source_code,
-                            rowid
-                        ],
-                    )?;
-                    updated += 1;
-                    total_tokens_imported =
-                        total_tokens_imported.saturating_add(rec.tokens - ex_tokens);
-                } else if !rec.is_final && ex_complete == 0 && rec.tokens > ex_tokens {
-                    tx.execute(
-                        "UPDATE usage
-                         SET session=?1, at=?2, tokens=?3, at_ns=?4, complete=0,
-                             input_tokens=?5, cache_read_tokens=?6, output_tokens=?7,
-                             legacy=0, input_at_ns=?4, cache_read_at_ns=?4, output_at_ns=?4,
-                             source_label=?8
-                         WHERE rowid=?9",
-                        params![
-                            rec.session,
-                            rec.at,
-                            rec.tokens,
-                            rec.at_ns,
-                            rec.input,
-                            rec.cache_read,
-                            rec.output,
-                            rec.source_code,
-                            rowid
-                        ],
-                    )?;
-                    in_progress += 1;
-                } else {
-                    duplicates += 1;
-                }
+            if !upgrade && !larger && !(correct_old_chunk && rec.tokens < tokens) {
+                duplicates += 1;
+                continue;
             }
+            if complete {
+                prior_verified = tokens;
+            }
+            // Imports are keyed by response across sessions and source types.
+            tx.execute(
+                "DELETE FROM usage WHERE provider='deepseek' AND response=?1",
+                [&rec.response_id],
+            )?;
         }
+        tx.execute(
+            "INSERT INTO usage(
+                provider,session,response,at,tokens,at_ns,complete,input_tokens,
+                cache_read_tokens,output_tokens,legacy,input_at_ns,cache_read_at_ns,
+                output_at_ns,source_label,deepseek_checked
+             ) VALUES('deepseek',?1,?2,?3,?4,?5,?6,?7,?8,?9,0,?5,?5,?5,?10,1)",
+            params![
+                rec.session,
+                rec.response_id,
+                rec.at,
+                rec.tokens,
+                rec.at_ns,
+                rec.is_final,
+                rec.input,
+                rec.cache_read,
+                rec.output,
+                rec.source_code
+            ],
+        )?;
+        if !rec.is_final {
+            in_progress += 1;
+            continue;
+        }
+        if existing.is_some() {
+            updated += 1;
+        } else {
+            imported += 1;
+        }
+        let overlaps: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM usage WHERE provider IN ('codex','claude') AND response=?1)",
+            [&rec.response_id],
+            |r| r.get(0),
+        )?;
+        if overlaps {
+            cross_client_overlaps += 1;
+        }
+        total_tokens_imported = total_tokens_imported.saturating_add(rec.tokens - prior_verified);
     }
 
     tx.commit()?;

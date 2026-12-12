@@ -13,7 +13,7 @@ pub struct Settings {
     pub enabled: Vec<String>,
     pub confirmed: bool,
 }
-const CURRENT_SCHEMA_VERSION: i32 = 7;
+const CURRENT_SCHEMA_VERSION: i32 = 8;
 pub const ANTIGRAVITY_REPAIR_VERSION: i32 = 5;
 const ANTIGRAVITY_REPAIR_KEY: &str = "antigravity_repair_version";
 
@@ -52,6 +52,7 @@ impl Store {
                 cache_read_at_ns INTEGER,
                 output_at_ns INTEGER,
                 source_label TEXT,
+                deepseek_checked INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY(provider,session,response)
             );
             CREATE INDEX IF NOT EXISTS usage_date ON usage(provider,at);
@@ -899,6 +900,10 @@ fn migrate_usage_schema(db: &mut Connection) -> Result<()> {
             "source_label",
             "ALTER TABLE usage ADD COLUMN source_label TEXT",
         ),
+        (
+            "deepseek_checked",
+            "ALTER TABLE usage ADD COLUMN deepseek_checked INTEGER NOT NULL DEFAULT 0",
+        ),
     ] {
         if !existing.contains(col) {
             tx.execute(ddl, [])?;
@@ -1038,6 +1043,17 @@ fn migrate_usage_schema(db: &mut Connection) -> Result<()> {
             }
         }
     }
+    // Exclude invalid pre-v8 counters from verified sums without discarding the
+    // response key. A later valid log entry can still replace this record.
+    tx.execute(
+        "UPDATE usage SET complete=0, legacy=0,
+            input_tokens=CASE WHEN input_tokens>=0 THEN input_tokens END,
+            cache_read_tokens=CASE WHEN cache_read_tokens>=0 THEN cache_read_tokens END,
+            output_tokens=CASE WHEN output_tokens>=0 THEN output_tokens END
+         WHERE provider IN ('codex','claude')
+           AND (tokens<0 OR input_tokens<0 OR cache_read_tokens<0 OR output_tokens<0)",
+        [],
+    )?;
     tx.execute_batch(&format!("PRAGMA user_version={CURRENT_SCHEMA_VERSION};"))?;
     tx.commit()?;
     Ok(())

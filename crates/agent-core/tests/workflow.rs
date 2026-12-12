@@ -944,7 +944,7 @@ fn legacy_db_upgrade_backfills_antigravity_preserves_deleted_logs_and_keeps_code
     {
         let con = store.connect()?;
         let ver: i32 = con.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        assert_eq!(ver, 7);
+        assert_eq!(ver, 8);
         assert!(store.antigravity_repair_pending()?);
         let codex_cursor_fp: String = con.query_row(
             "SELECT fingerprint FROM cursors WHERE provider='codex'",
@@ -6473,5 +6473,190 @@ fn deepseek_import_rejects_out_of_range_ports_without_dropping_valid_rows() -> a
     assert_eq!(result.unverifiable, 2);
     assert_eq!(result.imported, 2);
     assert_eq!(result.total_tokens_imported, 600);
+    Ok(())
+}
+
+#[test]
+fn deepseek_envelope_and_raw_response_share_one_cross_client_key() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let store = Store::open(&dir.path().join("envelope.sqlite"))?;
+    store.settings(false, || {
+        vec![agent("codex", "installed"), agent("deepseek", "installed")]
+    })?;
+    store.select(vec!["codex".into(), "deepseek".into()])?;
+    let ts = chrono::Utc::now().timestamp();
+    let db = store.connect()?;
+    db.execute(
+        "INSERT INTO usage(provider,session,response,at,tokens,at_ns,complete,legacy)
+        VALUES('codex','s','resp-1',?1,500,?2,1,0)",
+        rusqlite::params![ts, ts * 1_000_000_000],
+    )?;
+    let mut event = json!({"id":"evt-1","type":"response.completed","response":{
+        "id":"resp-1","model":"deepseek-chat","created_at":ts,"usage":{"total_tokens":500}
+    }});
+    let import = |value: &serde_json::Value| {
+        deepseek::import_usage_records(
+            &store,
+            &value.to_string(),
+            deepseek::SOURCE_OPEN_PLATFORM_API,
+        )
+    };
+    assert_eq!(import(&event)?.cross_client_overlaps, 1);
+    assert_eq!(
+        history::dashboard_stats(&store, None)?.tokens_total,
+        Some(500)
+    );
+    assert_eq!(import(&event["response"])?.duplicates, 1);
+
+    // Simulate an old release that stored the outer event ID in addition to the raw response.
+    db.execute(
+        "INSERT INTO usage(provider,session,response,at,tokens,at_ns,complete,legacy,source_label)
+        VALUES('deepseek','open_platform_api','evt-1',?1,500,?2,1,0,'open_platform_api')",
+        rusqlite::params![ts, ts * 1_000_000_000],
+    )?;
+    assert_eq!(import(&event)?.total_tokens_imported, -500);
+    assert_eq!(import(&event)?.total_tokens_imported, 0);
+    assert_eq!(
+        history::dashboard_stats(&store, Some("deepseek"))?.tokens_total,
+        Some(500)
+    );
+    assert_eq!(
+        history::dashboard_stats(&store, None)?.tokens_total,
+        Some(500)
+    );
+
+    event["response_id"] = json!("conflict");
+    assert_eq!(import(&event)?.unverifiable, 1);
+    event.as_object_mut().unwrap().remove("response_id");
+    event["response"].as_object_mut().unwrap().remove("id");
+    assert_eq!(import(&event)?.unverifiable, 1);
+    Ok(())
+}
+
+#[test]
+fn deepseek_ambiguous_chunks_wait_for_a_smaller_final_total() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let store = Store::open(&dir.path().join("chunks.sqlite"))?;
+    let ts = chrono::Utc::now().timestamp();
+    let mut chunk = json!({"id":"stream","object":"chat.completion.chunk","model":"deepseek-chat",
+        "created":ts,"usage":{"total_tokens":300}});
+    let import = |value: &serde_json::Value| {
+        deepseek::import_usage_records(
+            &store,
+            &value.to_string(),
+            deepseek::SOURCE_OPEN_PLATFORM_API,
+        )
+    };
+    assert_eq!(import(&chunk)?.in_progress, 1);
+    for choices in [
+        json!(null),
+        json!({}),
+        json!([{"finish_reason":"stop"},{"finish_reason":null}]),
+    ] {
+        chunk["choices"] = choices;
+        assert_eq!(import(&chunk)?.duplicates, 1);
+    }
+    assert_eq!(
+        history::dashboard_stats(&store, Some("deepseek"))?.tokens_total,
+        None
+    );
+    let mut done = chunk.clone();
+    done["usage"]["total_tokens"] = json!(250);
+    done["choices"] = json!([]);
+    assert_eq!(import(&done)?.updated, 1);
+    assert_eq!(import(&chunk)?.duplicates, 1);
+    assert_eq!(
+        history::dashboard_stats(&store, Some("deepseek"))?.tokens_total,
+        Some(250)
+    );
+
+    // A v7 intermediate record was incorrectly included in verified totals.
+    store.connect()?.execute(
+        "INSERT INTO usage(provider,session,response,at,tokens,at_ns,complete,legacy,source_label)
+        VALUES('deepseek','open_platform_api','older',?1,300,?2,1,0,'open_platform_api')",
+        rusqlite::params![ts, ts * 1_000_000_000],
+    )?;
+    done["id"] = json!("older");
+    assert_eq!(import(&done)?.total_tokens_imported, -50);
+    done["usage"]["total_tokens"] = json!(200);
+    assert_eq!(import(&done)?.duplicates, 1);
+    assert_eq!(
+        history::dashboard_stats(&store, Some("deepseek"))?.tokens_total,
+        Some(500)
+    );
+    Ok(())
+}
+
+#[test]
+fn malformed_counters_never_reduce_verified_usage_or_overflow() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("counts.sqlite");
+    let store = Store::open(&path)?;
+    store.settings(false, || vec![agent("codex", "installed"), agent("claude", "installed")])?;
+    store.select(vec!["codex".into(), "claude".into()])?;
+    let now = chrono::Utc::now();
+    let ts = now.to_rfc3339();
+    let codex = |id: &str, usage: serde_json::Value| {
+        json!({"type":"token_usage_record","timestamp":ts,
+        "payload":{"session_id":"s","response_id":id,"usage":usage}})
+        .to_string()
+    };
+    let claude = |id: &str, i: i64, o: i64, c: i64| {
+        json!({"type":"assistant","sessionId":"s","timestamp":ts,
+        "message":{"id":id,"usage":{"input_tokens":i,"output_tokens":o,"cache_creation_input_tokens":c}}}).to_string()
+    };
+    fs::write(
+        dir.path().join("rollout-1.jsonl"),
+        [
+            codex("a", json!({"total_tokens":-9})),
+            codex("b", json!({"total_tokens":100,"output_tokens":-1})),
+            codex("c", json!({"total_tokens":0})),
+            codex("d", json!({"total_tokens":21})),
+        ]
+        .join("\n")
+            + "\n",
+    )?;
+    fs::write(
+        dir.path().join("claude.jsonl"),
+        [
+            claude("a", 7, -10, 0),
+            claude("b", i64::MAX, 1, 0),
+            claude("c", 7, 1, -1),
+            claude("d", 7, 1, 0),
+        ]
+        .join("\n")
+            + "\n",
+    )?;
+    let mut monitor = Monitor::default();
+    let codex = monitor.update(&store, "codex", dir.path())?;
+    assert_eq!((codex.today, codex.today_complete_steps), (Some(21), 2));
+    let claude = monitor.update(&store, "claude", dir.path())?;
+    assert_eq!((claude.today, claude.today_complete_steps), (Some(8), 1));
+    for usage in [
+        json!({"total_tokens":-1,"prompt_tokens":5,"completion_tokens":1}),
+        json!({"total_tokens":6,"input_tokens_details":{"cached_tokens":-1}}),
+    ] {
+        let record =
+            json!({"model":"deepseek-chat","id":"bad","created":now.timestamp(),"usage":usage});
+        assert_eq!(
+            deepseek::parse_usage_batch(&record.to_string(), deepseek::SOURCE_OPEN_PLATFORM_API)?
+                .unverifiable,
+            1
+        );
+    }
+    let db = store.connect()?;
+    db.execute_batch("ALTER TABLE usage DROP COLUMN deepseek_checked; PRAGMA user_version=7;")?;
+    db.execute(
+        "INSERT INTO usage(provider,session,response,at,tokens,complete,legacy)
+        VALUES('claude','old','negative',?1,-3,1,0)",
+        [now.timestamp()],
+    )?;
+    drop(db);
+    let reopened = Store::open(&path)?;
+    let stats = history::dashboard_stats(&reopened, Some("claude"))?;
+    assert_eq!(
+        (stats.tokens_total, stats.incomplete_steps_total),
+        (Some(8), 1)
+    );
     Ok(())
 }

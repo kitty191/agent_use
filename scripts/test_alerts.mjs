@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { defaultAlerts, evaluateAlerts } from "../src/alerts.ts";
+import { defaultAlerts, evaluateAlerts, quotaTone } from "../src/alerts.ts";
 
 const options = { ...defaultAlerts, enabled: true };
 const noon = new Date(2026, 11, 10, 12, 0);
@@ -54,4 +54,38 @@ test("opt-out and quiet hours spanning midnight", () => {
     assert.deepEqual(run({}, {}, new Date(2026, 11, 10, hour), quiet).messages, []);
   }
   assert.equal(run({}, {}, new Date(2026, 11, 10, 8), quiet).messages.length, 1);
+});
+
+test("quiet hours track recoveries and don't replay muted warnings", () => {
+  const prefs = { ...options, quiet: true };
+  const night = new Date(2026, 11, 10, 23);
+  const morning = new Date(2026, 11, 11, 8);
+  for (const [low, recovered] of [
+    [{ failures: 3 }, { windows: [] }],
+    [{ windows: [], yuan: 3 }, { windows: [], yuan: 25 }],
+    [{}, { windows: [{ ...input.windows[0], percent: 95, reset: reset + 86400 }] }],
+  ]) {
+    const first = run({}, low, noon, prefs);
+    assert.equal(first.messages.length, 1);
+    const clear = run(first.next, recovered, night, prefs);
+    assert.deepEqual(clear.messages, []);
+    assert.equal(run(clear.next, low, morning, prefs).messages.length, 1);
+    const muted = run({}, low, night, prefs);
+    assert.deepEqual(muted.messages, []);
+    assert.deepEqual(run(muted.next, low, morning, prefs).messages, []);
+  }
+});
+
+test("menu and dashboard tones follow configured notification thresholds", () => {
+  for (const [warning, critical, percent, tone] of [
+    [20, 10, 25, "healthy"], [20, 10, 13, "warn"], [20, 10, 5, "danger"],
+    [30, 15, 30, "warn"], [30, 15, 15, "danger"], [0, 0, 3, "healthy"],
+    [0, 0, 0, "danger"],
+  ]) {
+    const prefs = { ...options, warning, critical };
+    assert.equal(quotaTone(percent, prefs), tone);
+    const reading = run({}, { windows: [{ ...input.windows[0], percent }] }, noon, prefs);
+    assert.equal(reading.next.windows.weekly.severity,
+      percent === 0 ? 3 : tone === "danger" ? 2 : tone === "warn" ? 1 : 0);
+  }
 });

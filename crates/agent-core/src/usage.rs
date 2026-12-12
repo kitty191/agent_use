@@ -1816,7 +1816,8 @@ fn record(id: &str, session_fallback: Option<&str>, event: &Value) -> Option<Par
         ("codex", "token_usage_record") => {
             let (at, at_ns) = parse_rfc3339(event["timestamp"].as_str()?)?;
             let p = &event["payload"];
-            let tokens = p["usage"]["total_tokens"].as_i64()?;
+            let usage = &p["usage"];
+            let tokens = optional_nonneg_i64(usage, "total_tokens").ok()??;
             Some(ParsedRecord {
                 session: p["session_id"].as_str()?.to_string(),
                 response: p["response_id"].as_str()?.to_string(),
@@ -1824,20 +1825,27 @@ fn record(id: &str, session_fallback: Option<&str>, event: &Value) -> Option<Par
                 at_ns,
                 tokens,
                 complete: true,
-                input: p["usage"]["input_tokens"].as_i64(),
-                cache_read: p["usage"]["cached_input_tokens"].as_i64(),
-                output: p["usage"]["output_tokens"].as_i64(),
+                input: optional_nonneg_i64(usage, "input_tokens").ok()?,
+                cache_read: optional_nonneg_i64(usage, "cached_input_tokens").ok()?,
+                output: optional_nonneg_i64(usage, "output_tokens").ok()?,
             })
         }
         ("claude", "assistant") => {
             let (at, at_ns) = parse_rfc3339(event["timestamp"].as_str()?)?;
             let m = &event["message"];
             let u = &m["usage"];
-            let input = u["input_tokens"].as_i64()?;
-            let output = u["output_tokens"].as_i64()?;
-            let cache_create = u["cache_creation_input_tokens"].as_i64().unwrap_or(0);
-            let cache_read = u["cache_read_input_tokens"].as_i64().unwrap_or(0);
-            let total = input + output + cache_create + cache_read;
+            let input = optional_nonneg_i64(u, "input_tokens").ok()??;
+            let output = optional_nonneg_i64(u, "output_tokens").ok()??;
+            let cache_create = optional_nonneg_i64(u, "cache_creation_input_tokens")
+                .ok()?
+                .unwrap_or(0);
+            let cache_read = optional_nonneg_i64(u, "cache_read_input_tokens")
+                .ok()?
+                .unwrap_or(0);
+            let total = input
+                .checked_add(output)?
+                .checked_add(cache_create)?
+                .checked_add(cache_read)?;
             Some(ParsedRecord {
                 session: event["sessionId"].as_str()?.to_string(),
                 response: m["id"].as_str()?.to_string(),

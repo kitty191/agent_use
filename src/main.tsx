@@ -10,6 +10,7 @@ import { createRoot } from "react-dom/client";
 import { invoke } from "@tauri-apps/api/core";
 import { HistoryView, localDateKey, type TokenParts } from "./HistoryView";
 import { DesktopSettings, desktopAvailable, menuOrder, useDesktop } from "./DesktopSettings";
+import { quotaTone, type AlertOptions } from "./alerts";
 import "./style.css";
 
 type Agent = {
@@ -469,12 +470,6 @@ function formatResetPill(seconds: number): string {
   return `${Math.max(1, m)}分重置`;
 }
 
-function quotaTone(remaining: number): QuotaTone {
-  if (remaining <= 15) return "danger";
-  if (remaining <= 35) return "warn";
-  return "healthy";
-}
-
 function windowPriorityScore(w: WindowData): number {
   const rem = windowRemainingPercent(w);
   const amt = windowRemainingAmount(w);
@@ -515,7 +510,7 @@ function resolveSelectedWindow(
   return windows[pickDefaultWindowIndex(windows)] ?? windows[0];
 }
 
-function describeWindowValue(w: WindowData) {
+function describeWindowValue(w: WindowData, alerts: AlertOptions) {
   const isDisabled = Boolean(w.disabled);
   const remPct = windowRemainingPercent(w);
   const amount = windowRemainingAmount(w);
@@ -526,7 +521,7 @@ function describeWindowValue(w: WindowData) {
   const tone: QuotaTone = isDisabled
     ? "muted"
     : remPct != null
-      ? quotaTone(remPct)
+      ? quotaTone(remPct, alerts)
       : "healthy";
 
   const amountLabel =
@@ -1321,7 +1316,7 @@ function menuSnapshot(
     const selectedWindow = resolveSelectedWindow(windows, selected[id]);
     const cached = quota && (!state?.fresh || state.err);
     const name = shortName(agent);
-    const rows: { name: string; value: string; reset?: string; percent?: number | null }[] = [];
+    const rows: { name: string; value: string; reset?: string; percent?: number | null; tone?: QuotaTone }[] = [];
     let value = "—";
     let note = state?.err ? "查询失败" : "";
     if (cached) note = state?.err ? "查询失败 · 上次数据" : "上次数据";
@@ -1336,10 +1331,10 @@ function menuSnapshot(
       if (!rows.length) rows.push({ name: "剩余金额", value: "—" });
     } else if (windows.length) {
       for (const w of windows) {
-        const desc = describeWindowValue(w);
+        const desc = describeWindowValue(w, options.alerts);
         const reset = w.reset && !w.disabled ? formatResetShort(w.reset - now) : "";
         const amount = w.disabled ? "已停用" : desc.compactValue;
-        rows.push({ name: windowTitle(w), value: amount, reset, percent: w.disabled ? null : desc.remPct });
+        rows.push({ name: windowTitle(w), value: amount, reset, tone: desc.tone, percent: w.disabled ? null : desc.remPct });
         if (w === selectedWindow) value = amount + (options.title === "reset" && reset ? " " + reset : "");
       }
     } else {
@@ -1802,6 +1797,22 @@ function App() {
     });
   }, [checkAlerts]);
 
+  const clearDeepSeekQuotaClientState = useCallback(() => {
+    localStorage.removeItem("agent-use-alerts:deepseek");
+    providerEpochRef.current.deepseek =
+      (providerEpochRef.current.deepseek ?? 0) + 1;
+    quotaInFlightRef.current.deepseek = false;
+    quotaRetryAtRef.current.deepseek = 0;
+    autoBackoffUntilRef.current.deepseek = 0;
+    autoFailCountRef.current.deepseek = 0;
+    setQuotaMap((prev) => {
+      if (!("deepseek" in prev)) return prev;
+      const copy = { ...prev };
+      delete copy.deepseek;
+      return copy;
+    });
+  }, []);
+
   const refreshProviderQuota = useCallback(
     async (id: string, trigger: "manual" | "auto" = "manual") => {
       if (!supportsQuota(id)) return false;
@@ -1834,10 +1845,15 @@ function App() {
           id,
         });
         if (
-          res.stale ||
           !enabledSetRef.current.has(id) ||
           (providerEpochRef.current[id] ?? 0) !== reqEpoch
         ) {
+          return false;
+        }
+        // The backend may detect an external key change even if this view
+        // did not initiate it. Never clear a newer request's state.
+        if (res.stale && id === "deepseek") {
+          clearDeepSeekQuotaClientState();
           return false;
         }
         const errMsg = res.error ?? "";
@@ -1929,7 +1945,7 @@ function App() {
         }
       }
     },
-    [reportQuota],
+    [reportQuota, clearDeepSeekQuotaClientState],
   );
 
   // Load cached quotas and poll enabled quota providers:
@@ -2157,22 +2173,6 @@ function App() {
     }
   }
 
-  const clearDeepSeekQuotaClientState = useCallback(() => {
-    localStorage.removeItem("agent-use-alerts:deepseek");
-    providerEpochRef.current.deepseek =
-      (providerEpochRef.current.deepseek ?? 0) + 1;
-    quotaInFlightRef.current.deepseek = false;
-    quotaRetryAtRef.current.deepseek = 0;
-    autoBackoffUntilRef.current.deepseek = 0;
-    autoFailCountRef.current.deepseek = 0;
-    setQuotaMap((prev) => {
-      if (!("deepseek" in prev)) return prev;
-      const copy = { ...prev };
-      delete copy.deepseek;
-      return copy;
-    });
-  }, []);
-
   const handleSaveDeepSeekKey = useCallback(async () => {
     const trimmed = dsKeyInput.trim();
     if (!trimmed) {
@@ -2279,7 +2279,7 @@ function App() {
         if (r.malformed_lines > 0) {
           parts.push(`格式错误 ${r.malformed_lines} 条`);
         }
-        if (r.updated > 0) parts.push(`修正流式最终用量 ${r.updated} 条`);
+        if (r.updated > 0) parts.push(`更新用量 ${r.updated} 条`);
         if (r.in_progress > 0)
           parts.push(`流式进行中 ${r.in_progress} 条（未计入已核验）`);
         if (r.duplicates > 0) parts.push(`跳过重复 ${r.duplicates} 条`);
@@ -2288,8 +2288,8 @@ function App() {
         if (r.unverifiable > 0) parts.push(`无法核验 ${r.unverifiable} 条`);
         if (r.cross_client_overlaps > 0)
           parts.push(`跨客户端重叠 ${r.cross_client_overlaps} 条（总览自动去重）`);
-        if (r.total_tokens_imported > 0) {
-          parts.push(`核验增量 +${r.total_tokens_imported.toLocaleString()} Tokens`);
+        if (r.total_tokens_imported !== 0) {
+          parts.push(`核验增量 ${r.total_tokens_imported > 0 ? "+" : ""}${r.total_tokens_imported.toLocaleString()} Tokens`);
         }
         const nothingUsable =
           r.imported === 0 &&
@@ -2486,7 +2486,7 @@ function App() {
         selectedWindowKeyByProvider[pillTargetAgent.id],
       );
       if (win) {
-        const desc = describeWindowValue(win);
+        const desc = describeWindowValue(win, desktop.options.alerts);
         const sub = desc.isDisabled
           ? "已停用"
           : win.reset != null
@@ -2519,6 +2519,7 @@ function App() {
     };
   }, [
     pillTargetAgent,
+    desktop.options.alerts,
     enabledSet,
     quotaMap,
     selectedWindowKeyByProvider,
@@ -3410,7 +3411,7 @@ function App() {
                                       )
                                     : null;
                                 const desc = win
-                                  ? describeWindowValue(win)
+                                  ? describeWindowValue(win, desktop.options.alerts)
                                   : null;
                                 const inCooldown = Boolean(
                                   qs && qs.retryAt > now * 1000,
@@ -3623,7 +3624,7 @@ function App() {
                     ? windowStableKey(activeWin)
                     : "";
                   const winDesc = activeWin
-                    ? describeWindowValue(activeWin)
+                    ? describeWindowValue(activeWin, desktop.options.alerts)
                     : null;
 
                   const isLocalSnapshot =
@@ -3939,7 +3940,7 @@ function App() {
                                         windowPriorityScore(a.w),
                                     )
                                     .map(({ w, key }) => {
-                                      const d = describeWindowValue(w);
+                                      const d = describeWindowValue(w, desktop.options.alerts);
                                       const selected = key === activeWinKey;
                                       return (
                                         <button

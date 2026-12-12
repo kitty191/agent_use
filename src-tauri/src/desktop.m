@@ -95,8 +95,8 @@ static void line(NSView *parent, CGFloat y) {
                 NSView *fill = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, track.frame.size.width * fraction, 4)];
                 fill.wantsLayer = YES;
                 fill.layer.cornerRadius = 2;
-                NSColor *tint = fraction <= 0.1 ? NSColor.systemRedColor :
-                    fraction <= 0.2 ? NSColor.systemOrangeColor : NSColor.systemGreenColor;
+                NSColor *tint = [row[@"tone"] isEqual:@"danger"] ? NSColor.systemRedColor :
+                    [row[@"tone"] isEqual:@"warn"] ? NSColor.systemOrangeColor : NSColor.systemGreenColor;
                 fill.layer.backgroundColor = tint.CGColor;
                 [track addSubview:fill];
                 [body addSubview:track];

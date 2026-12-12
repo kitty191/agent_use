@@ -27,6 +27,12 @@ export type AlertState = {
   windows?: Record<string, Reading>;
 };
 
+export function quotaTone(percent: number, options: Pick<AlertOptions, "warning" | "critical">) {
+  if (percent <= 0 || (options.critical > 0 && percent <= options.critical)) return "danger";
+  if (options.warning > 0 && percent <= options.warning) return "warn";
+  return "healthy";
+}
+
 export function evaluateAlerts(
   options: AlertOptions,
   prev: AlertState,
@@ -40,11 +46,15 @@ export function evaluateAlerts(
     ? clock >= start && clock < end
     : clock >= start || clock < end);
   const next = { ...prev };
-  if (!options.enabled || muted) return { next, messages };
+  if (!options.enabled) return { next, messages };
+  // Quiet hours suppress delivery only. Keep tracking recoveries and new crossings.
+  const notify = (message: string) => {
+    if (!muted) messages.push(message);
+  };
 
   if (input.failures) {
     if (options.failures && input.failures >= options.failures && !prev.failed) {
-      messages.push(input.provider + " 已连续 " + input.failures + " 次查询失败");
+      notify(input.provider + " 已连续 " + input.failures + " 次查询失败");
       next.failed = true;
     }
     return { next, messages };
@@ -57,7 +67,7 @@ export function evaluateAlerts(
   if (input.yuan != null) {
     next.lowBalance = options.cny > 0 && input.yuan < options.cny;
     if (next.lowBalance && !(sameAccount && prev.lowBalance)) {
-      messages.push("DeepSeek 余额仅剩 ¥" + input.yuan.toFixed(2));
+      notify("DeepSeek 余额仅剩 ¥" + input.yuan.toFixed(2));
     }
   }
 
@@ -66,15 +76,16 @@ export function evaluateAlerts(
     const old = readings[w.key];
     const resetConfirmed = old?.reset != null && old.reset <= now.getTime() / 1000
       && (w.reset == null || w.reset > old.reset) && w.percent > old.percent;
+    const tone = quotaTone(w.percent, options);
     const severity = w.percent === 0 ? (options.exhausted ? 3 : 0)
-      : options.critical && w.percent <= options.critical ? 2
-      : options.warning && w.percent <= options.warning ? 1 : 0;
+      : tone === "danger" ? 2
+      : tone === "warn" ? 1 : 0;
     const label = input.provider + " · " + w.title;
     if (severity && (resetConfirmed || severity > (old?.severity ?? 0))) {
-      messages.push(label + (severity === 3 ? "已耗尽" :
+      notify(label + (severity === 3 ? "已耗尽" :
         (severity === 2 ? "严重不足，剩余 " : "剩余 ") + Number(w.percent.toFixed(1)) + "%"));
     } else if (options.recovery && resetConfirmed) {
-      messages.push(label + "已恢复，剩余 " + Number(w.percent.toFixed(1)) + "%");
+      notify(label + "已恢复，剩余 " + Number(w.percent.toFixed(1)) + "%");
     }
     readings[w.key] = { percent: w.percent, reset: w.reset, severity };
   }
