@@ -2553,8 +2553,7 @@ p {
   border-bottom: none;
 }
 .desktop-line input[type="number"],
-.desktop-line input[type="time"],
-.desktop-line select {
+.desktop-line input[type="time"] {
   background: var(--subcard-bg);
   border: 1px solid var(--border-strong);
   border-radius: 7px;

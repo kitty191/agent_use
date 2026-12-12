@@ -159,16 +159,18 @@ static AgentMenu *menu;
 void au_install(MenuAction action) {
     menu = [AgentMenu new];
     menu.action = action;
-    menu.item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
+    menu.item = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
     NSStatusBarButton *button = menu.item.button;
     button.target = menu;
     button.action = @selector(toggle:);
     button.toolTip = @"Agent Use";
     if (@available(macOS 11.0, *)) {
         button.image = [NSImage imageWithSystemSymbolName:@"chart.bar.fill" accessibilityDescription:@"Agent Use"];
-        button.imagePosition = NSImageLeading;
     }
-    button.title = @" Agent Use";
+    if (!button.image) button.image = [NSImage imageNamed:NSImageNameActionTemplate];
+    button.imagePosition = NSImageOnly;
+    button.title = @"";
+    button.accessibilityLabel = @"Agent Use";
     menu.panel = [NSPopover new];
     menu.panel.behavior = NSPopoverBehaviorTransient;
     menu.panel.contentViewController = [NSViewController new];
@@ -182,20 +184,6 @@ void au_update(const char *payload) {
     NSDictionary *snapshot = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
     if (![snapshot isKindOfClass:NSDictionary.class]) return;
     menu.data = snapshot;
-    NSString *title = snapshot[@"title"];
-    NSStatusBarButton *button = menu.item.button;
-    button.toolTip = title.length ? title : @"Agent Use";
-    // Leave room for other menu extras and the camera housing on small displays.
-    CGFloat limit = MIN(320, NSScreen.mainScreen.frame.size.width * 0.22);
-    while ([title sizeWithAttributes:@{NSFontAttributeName: button.font ?: [NSFont menuBarFontOfSize:0]}].width > limit) {
-        NSRange split = [title rangeOfString:@"  ·  " options:NSBackwardsSearch];
-        if (split.location == NSNotFound) {
-            title = @"Agent Use";
-            break;
-        }
-        title = [[title substringToIndex:split.location] stringByAppendingString:@" …"];
-    }
-    button.title = title.length ? [@" " stringByAppendingString:title] : (button.image ? @"" : @"AU");
     if (menu.panel.shown) [menu render];
 }
 

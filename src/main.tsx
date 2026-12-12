@@ -1302,28 +1302,23 @@ function menuSnapshot(
   options: ReturnType<typeof useDesktop>["options"],
   quotas: Record<string, QuotaState>,
   usage: Record<string, Usage>,
-  selected: Record<string, string>,
   stats: DashboardStats | null,
   now: number,
 ) {
-  const title: string[] = [];
   const visible = menuOrder(agents, options.order).filter(a => !options.hidden.includes(a.id));
   const groups = visible.map(agent => {
     const id = agent.id;
     const state = agent.status === "history" ? undefined : quotas[id];
     const quota = state?.quota ?? null;
     const windows = quota?.windows ?? [];
-    const selectedWindow = resolveSelectedWindow(windows, selected[id]);
     const cached = quota && (!state?.fresh || state.err);
     const name = shortName(agent);
     const rows: { name: string; value: string; reset?: string; percent?: number | null; tone?: QuotaTone }[] = [];
-    let value = "—";
     let note = state?.err ? "查询失败" : "";
     if (cached) note = state?.err ? "查询失败 · 上次数据" : "上次数据";
     else if (state?.busy) note = "更新中…";
     if (id === "deepseek") {
       const balance = describeDeepSeekBalance(quota);
-      if (balance.hasBalance) value = balance.compactJoined;
       if (!cached && balance.apiAvailable === false) note = "API 不可调用";
       for (const b of balance.balances) {
         rows.push({ name: b.currency + " 剩余金额", value: formatCurrencyAmount(b.currency, b.total_balance) });
@@ -1335,7 +1330,6 @@ function menuSnapshot(
         const reset = w.reset && !w.disabled ? formatResetShort(w.reset - now) : "";
         const amount = w.disabled ? "已停用" : desc.compactValue;
         rows.push({ name: windowTitle(w), value: amount, reset, tone: desc.tone, percent: w.disabled ? null : desc.remPct });
-        if (w === selectedWindow) value = amount + (options.title === "reset" && reset ? " " + reset : "");
       }
     } else {
       const u = usage[id];
@@ -1343,15 +1337,11 @@ function menuSnapshot(
         u.today_incomplete_steps, u.today_legacy_steps).compact : "—";
       rows.push({ name: "今日 Token", value: tokens });
       if (supportsQuota(id)) note ||= "暂无额度";
-      else value = tokens;
     }
-    title.push((id === "antigravity" ? "AG" : name) + " " + (cached ? "上次 " : "") + value);
     return { name, note, rows };
   });
   const today = formatCompactTokens(stats?.tokens_1d);
-  if (options.today) title.push("今日 " + today);
   return JSON.stringify({
-    title: options.title === "icon" ? "" : title.join("  ·  "),
     groups, today, month: formatCompactTokens(stats?.tokens_month),
     busy: agents.some(a => quotas[a.id]?.busy),
   });
@@ -2390,7 +2380,7 @@ function App() {
 
   const overview = statsByKey.overview;
   const menuPayload = desktopAvailable ? menuSnapshot(
-    confirmed ? orderedTabs : [], desktop.options, quotaMap, usageMap, selectedWindowKeyByProvider,
+    confirmed ? orderedTabs : [], desktop.options, quotaMap, usageMap,
     overview?.day === dashboardDay ? overview.data : null, now,
   ) : "";
   useEffect(() => {

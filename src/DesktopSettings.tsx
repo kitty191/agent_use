@@ -8,8 +8,6 @@ const defaults = {
   hideDock: false,
   order: [] as string[],
   hidden: [] as string[],
-  title: "value",
-  today: false,
   alerts: defaultAlerts,
 };
 type Options = typeof defaults;
@@ -154,16 +152,7 @@ export function DesktopSettings({ desktop, agents }: {
           await invoke("dock_visibility", { visible: !hidden });
           save({ hideDock: hidden });
         })} />
-      <label className="desktop-line">菜单栏显示
-        <select value={options.title} onChange={e => save({ title: e.target.value })}>
-          <option value="value">剩余额度或余额</option>
-          <option value="reset">剩余值与重置倒计时</option>
-          <option value="icon">仅图标</option>
-        </select>
-      </label>
-      {options.title !== "icon" && <Switch label="附加今日 Token" checked={options.today}
-        change={today => save({ today })} />}
-      <p>勾选菜单栏和小窗中的平台，用箭头调整顺序。Token 合计与总览一致。</p>
+      <p>点击菜单栏图标查看用量。勾选要在小窗中显示的平台，用箭头调整顺序。Token 合计与总览一致。</p>
       {rows.map(({ id, name }, index) => <div key={id} className="desktop-line">
         <label><input type="checkbox" checked={!options.hidden.includes(id)}
           onChange={e => save({ hidden: e.target.checked ? options.hidden.filter(v => v !== id)
