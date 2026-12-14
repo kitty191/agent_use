@@ -89,3 +89,50 @@ test("menu and dashboard tones follow configured notification thresholds", () =>
       percent === 0 ? 3 : tone === "danger" ? 2 : tone === "warn" ? 1 : 0);
   }
 });
+
+test("pre-reset reminder, USD currency threshold, countdown zero pending, and focus pool selector", async () => {
+  const { formatResetCountdown, formatQuotaPercent, selectFocusWindow } = await import("../src/alerts.ts");
+  assert.equal(formatResetCountdown(1000, 1000), "待确认");
+  assert.equal(formatResetCountdown(900, 1000), "待确认");
+  assert.equal(formatResetCountdown(1000 + 3660, 1000), "1小时 1分");
+  assert.equal(formatQuotaPercent(72.5, "remaining"), "剩余 72.5%");
+  assert.equal(formatQuotaPercent(72.5, "used"), "已用 27.5%");
+
+  const pickedTight = selectFocusWindow([
+    { pool: "weekly", remaining_percent: 80 },
+    { pool: "5h", remaining_percent: 25 },
+  ], "tightest");
+  assert.equal(pickedTight?.pool, "5h");
+  const pickedPin = selectFocusWindow([
+    { pool: "weekly", remaining_percent: 80 },
+    { pool: "5h", remaining_percent: 25 },
+  ], "weekly");
+  assert.equal(pickedPin?.pool, "weekly");
+
+  const leadOpts = { ...options, resetLeadMinutes: 15, usd: 5 };
+  const soonReset = noon.getTime() / 1000 + 600; // 10 min left
+  const r1 = run({}, { windows: [{ key: "5h", title: "5小时", reset: soonReset, percent: 60 }], usd: 3 }, noon, leadOpts);
+  assert.equal(r1.messages.length, 2);
+  assert.match(r1.messages[0], /\$3\.00/);
+  assert.match(r1.messages[1], /后重置/);
+  // Repeated tick within same reset window must NOT spam pre-reset reminder
+  const r2 = run(r1.next, { windows: [{ key: "5h", title: "5小时", reset: soonReset, percent: 55 }], usd: 2.5 }, noon, leadOpts);
+  assert.deepEqual(r2.messages, []);
+});
+
+test("budget alert gate respects global enabled flag and quiet hours", async () => {
+  const { shouldDeliverBudgetAlert, isQuietHours } = await import("../src/alerts.ts");
+  assert.deepEqual(
+    shouldDeliverBudgetAlert({ enabled: false, quiet: false, start: "22:00", end: "08:00" }, noon),
+    { allowed: false, reason: "disabled" },
+  );
+  assert.equal(isQuietHours({ quiet: true, start: "22:00", end: "08:00" }, new Date(2026, 4, 2, 23, 30)), true);
+  assert.deepEqual(
+    shouldDeliverBudgetAlert({ enabled: true, quiet: true, start: "22:00", end: "08:00" }, new Date(2026, 4, 2, 23, 30)),
+    { allowed: false, reason: "quiet_hours" },
+  );
+  assert.deepEqual(
+    shouldDeliverBudgetAlert({ enabled: true, quiet: true, start: "22:00", end: "08:00" }, noon),
+    { allowed: true, reason: null },
+  );
+});

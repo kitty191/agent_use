@@ -29,8 +29,10 @@ pub struct TokenParts {
     pub output: Option<i64>,
 }
 
-#[derive(Serialize, Debug)]
+#[derive(Serialize, Debug, Clone)]
 pub struct Usage {
+    pub deepseek_sources: Option<Vec<crate::deepseek::DeepSeekSourceSummary>>,
+    pub dsh_revision: Option<String>,
     pub today: Option<i64>,
     pub today_complete_steps: i64,
     pub today_incomplete_steps: i64,
@@ -58,7 +60,11 @@ struct ParsedRecord {
     complete: bool,
     input: Option<i64>,
     cache_read: Option<i64>,
+    cache_write: Option<i64>,
     output: Option<i64>,
+    reasoning: Option<i64>,
+    model: Option<String>,
+    project: Option<String>,
 }
 
 #[derive(Default)]
@@ -84,8 +90,8 @@ pub struct Monitor {
     recent: BTreeSet<(SystemTime, PathBuf)>,
     last_reconcile: Option<Instant>,
     codex_day_dirs: BTreeMap<PathBuf, SystemTime>,
-    antigravity_transcripts: BTreeMap<PathBuf, (SystemTime, u64, Option<(u32, i64, u64)>)>,
-    known_jsonl_files: BTreeMap<PathBuf, (SystemTime, u64, Option<(u32, i64, u64)>)>,
+    antigravity_transcripts: BTreeMap<PathBuf, (SystemTime, u64, Option<(u32, i64, u64)>, String)>,
+    known_jsonl_files: BTreeMap<PathBuf, (SystemTime, u64, Option<(u32, i64, u64)>, String)>,
     failed_files: BTreeMap<PathBuf, FailedFile>,
     repair_next_retry: Option<Instant>,
     changes: Arc<Mutex<Changes>>,
@@ -260,7 +266,7 @@ impl Monitor {
                 match std::fs::metadata(file_path) {
                     Ok(meta) => {
                         let perm_sig = file_perm_sig(&meta);
-                        let sig = (meta.modified()?, meta.len(), perm_sig);
+                        let sig = (meta.modified()?, meta.len(), perm_sig, file_id(&meta));
                         if let Some(failed) = self.failed_files.get(file_path) {
                             let sig_changed = failed.sig != perm_sig;
                             if sig_changed || now_inst >= failed.next_retry {
@@ -325,7 +331,7 @@ impl Monitor {
                 match std::fs::metadata(transcript) {
                     Ok(meta) => {
                         let perm_sig = file_perm_sig(&meta);
-                        let sig = (meta.modified()?, meta.len(), perm_sig);
+                        let sig = (meta.modified()?, meta.len(), perm_sig, file_id(&meta));
                         if let Some(failed) = self.failed_files.get(transcript) {
                             let sig_changed = failed.sig != perm_sig;
                             if sig_changed {
@@ -697,6 +703,8 @@ fn totals(
     };
 
     Ok(Usage {
+        deepseek_sources: None,
+        dsh_revision: None,
         today,
         today_complete_steps,
         today_incomplete_steps,
@@ -1177,6 +1185,7 @@ fn repair_cursor_task(
         "UPDATE antigravity_repair_tasks SET done=1 WHERE target=?1",
         [target],
     )?;
+    let _ = Store::bump_usage_data_version_tx(&tx);
     tx.commit()?;
     Ok(())
 }
@@ -1322,6 +1331,7 @@ fn repair_session_task(
         "UPDATE antigravity_repair_tasks SET done=1 WHERE target=?1",
         [session],
     )?;
+    let _ = Store::bump_usage_data_version_tx(&tx);
     tx.commit()?;
     Ok(())
 }
@@ -1644,12 +1654,29 @@ fn upsert_antigravity_record(tx: &rusqlite::Transaction<'_>, rec: &ParsedRecord)
         .saturating_add(output.unwrap_or(0));
 
     tx.execute(
-        "INSERT OR REPLACE INTO usage(
+        "INSERT INTO usage(
             provider,session,response,at,tokens,at_ns,complete,
-            input_tokens,cache_read_tokens,output_tokens,legacy,
+            input_tokens,cache_read_tokens,cache_write_tokens,output_tokens,reasoning_tokens,
+            model,project,legacy,
             input_at_ns,cache_read_at_ns,output_at_ns
          )
-         VALUES('antigravity',?1,?2,?3,?4,?5,?6,?7,?8,?9,0,?10,?11,?12)",
+         VALUES('antigravity',?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,0,?14,?15,?16)
+         ON CONFLICT(provider,session,response) DO UPDATE SET
+            at=excluded.at,
+            tokens=excluded.tokens,
+            at_ns=excluded.at_ns,
+            complete=excluded.complete,
+            input_tokens=excluded.input_tokens,
+            cache_read_tokens=excluded.cache_read_tokens,
+            cache_write_tokens=COALESCE(excluded.cache_write_tokens, usage.cache_write_tokens),
+            output_tokens=excluded.output_tokens,
+            reasoning_tokens=COALESCE(excluded.reasoning_tokens, usage.reasoning_tokens),
+            model=COALESCE(excluded.model, usage.model),
+            project=COALESCE(excluded.project, usage.project),
+            legacy=0,
+            input_at_ns=excluded.input_at_ns,
+            cache_read_at_ns=excluded.cache_read_at_ns,
+            output_at_ns=excluded.output_at_ns",
         params![
             rec.session,
             rec.response,
@@ -1659,7 +1686,11 @@ fn upsert_antigravity_record(tx: &rusqlite::Transaction<'_>, rec: &ParsedRecord)
             i64::from(complete),
             input,
             cache_read,
+            rec.cache_write,
             output,
+            rec.reasoning,
+            rec.model,
+            rec.project,
             in_ts,
             cr_ts,
             out_ts,
@@ -1732,6 +1763,7 @@ fn import_file(
         .map_err(|e| OpError::Io(e.into()))?;
     let tx = db.transaction()?;
     let mut bytes = Vec::new();
+    let mut wrote_any = false;
     loop {
         bytes.clear();
         let len = reader
@@ -1743,12 +1775,22 @@ fn import_file(
         pos += len as u64;
         if let Ok(event) = serde_json::from_slice::<Value>(&bytes) {
             if let Some(rec) = record(id, session_fallback, &event) {
+                if crate::data_mgmt::is_tombstoned_tx(&tx, id, &rec.session, &rec.response)
+                    .map_err(OpError::Db)?
+                {
+                    continue;
+                }
+                wrote_any = true;
                 if id == "antigravity" {
                     upsert_antigravity_record(&tx, &rec).map_err(OpError::Db)?;
                 } else {
                     tx.execute(
-                        "INSERT INTO usage(provider,session,response,at,tokens,at_ns,complete,input_tokens,cache_read_tokens,output_tokens,legacy)
-                         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,0)
+                        "INSERT INTO usage(
+                            provider,session,response,at,tokens,at_ns,complete,
+                            input_tokens,cache_read_tokens,cache_write_tokens,output_tokens,reasoning_tokens,
+                            model,project,legacy
+                         )
+                         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,0)
                          ON CONFLICT(provider,session,response) DO UPDATE SET
                             at=excluded.at,
                             at_ns=excluded.at_ns,
@@ -1756,7 +1798,11 @@ fn import_file(
                             complete=excluded.complete,
                             input_tokens=excluded.input_tokens,
                             cache_read_tokens=excluded.cache_read_tokens,
+                            cache_write_tokens=COALESCE(excluded.cache_write_tokens, usage.cache_write_tokens),
                             output_tokens=excluded.output_tokens,
+                            reasoning_tokens=COALESCE(excluded.reasoning_tokens, usage.reasoning_tokens),
+                            model=COALESCE(excluded.model, usage.model),
+                            project=COALESCE(excluded.project, usage.project),
                             legacy=0
                          WHERE COALESCE(excluded.at_ns, excluded.at * 1000000000)
                                 >= COALESCE(usage.at_ns, usage.at * 1000000000)",
@@ -1770,7 +1816,11 @@ fn import_file(
                             i64::from(rec.complete),
                             rec.input,
                             rec.cache_read,
+                            rec.cache_write,
                             rec.output,
+                            rec.reasoning,
+                            rec.model,
+                            rec.project,
                         ],
                     )?;
                 }
@@ -1782,6 +1832,9 @@ fn import_file(
         "INSERT OR REPLACE INTO cursors VALUES(?1,?2,?3,?4)",
         params![id, key, fingerprint, pos_i64],
     )?;
+    if wrote_any {
+        let _ = Store::bump_usage_data_version_tx(&tx);
+    }
     tx.commit()?;
     Ok(())
 }
@@ -1818,6 +1871,20 @@ fn record(id: &str, session_fallback: Option<&str>, event: &Value) -> Option<Par
             let p = &event["payload"];
             let usage = &p["usage"];
             let tokens = optional_nonneg_i64(usage, "total_tokens").ok()??;
+            let model = p["model"]
+                .as_str()
+                .or_else(|| event["model"].as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let project = p["cwd"]
+                .as_str()
+                .or_else(|| event["cwd"].as_str())
+                .map(|s| crate::analytics::mask_project_label(Some(s)).0)
+                .filter(|s| s != "unknown");
+            let reasoning = optional_nonneg_i64(&usage["output_tokens_details"], "reasoning_tokens")
+                .ok()
+                .flatten()
+                .or_else(|| optional_nonneg_i64(usage, "reasoning_tokens").ok().flatten());
             Some(ParsedRecord {
                 session: p["session_id"].as_str()?.to_string(),
                 response: p["response_id"].as_str()?.to_string(),
@@ -1827,7 +1894,11 @@ fn record(id: &str, session_fallback: Option<&str>, event: &Value) -> Option<Par
                 complete: true,
                 input: optional_nonneg_i64(usage, "input_tokens").ok()?,
                 cache_read: optional_nonneg_i64(usage, "cached_input_tokens").ok()?,
+                cache_write: None,
                 output: optional_nonneg_i64(usage, "output_tokens").ok()?,
+                reasoning,
+                model,
+                project,
             })
         }
         ("claude", "assistant") => {
@@ -1846,6 +1917,14 @@ fn record(id: &str, session_fallback: Option<&str>, event: &Value) -> Option<Par
                 .checked_add(output)?
                 .checked_add(cache_create)?
                 .checked_add(cache_read)?;
+            let model = m["model"]
+                .as_str()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let project = event["cwd"]
+                .as_str()
+                .map(|s| crate::analytics::mask_project_label(Some(s)).0)
+                .filter(|s| s != "unknown");
             Some(ParsedRecord {
                 session: event["sessionId"].as_str()?.to_string(),
                 response: m["id"].as_str()?.to_string(),
@@ -1855,7 +1934,11 @@ fn record(id: &str, session_fallback: Option<&str>, event: &Value) -> Option<Par
                 complete: true,
                 input: Some(input),
                 cache_read: Some(cache_read),
+                cache_write: Some(cache_create),
                 output: Some(output),
+                reasoning: None,
+                model,
+                project,
             })
         }
         ("antigravity", "PLANNER_RESPONSE") => {
@@ -1874,6 +1957,16 @@ fn record(id: &str, session_fallback: Option<&str>, event: &Value) -> Option<Par
                 .unwrap_or(0)
                 .checked_add(cache_read.unwrap_or(0))?
                 .checked_add(output.unwrap_or(0))?;
+            let model = event["model"]
+                .as_str()
+                .or_else(|| event["model_name"].as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let project = event["workspace"]
+                .as_str()
+                .or_else(|| event["cwd"].as_str())
+                .map(|s| crate::analytics::mask_project_label(Some(s)).0)
+                .filter(|s| s != "unknown");
             Some(ParsedRecord {
                 session,
                 response: step.to_string(),
@@ -1883,7 +1976,181 @@ fn record(id: &str, session_fallback: Option<&str>, event: &Value) -> Option<Par
                 complete,
                 input,
                 cache_read,
+                cache_write: None,
                 output,
+                reasoning: optional_nonneg_i64(event, "reasoning_tokens").ok().flatten(),
+                model,
+                project,
+            })
+        }
+        ("gemini", "usage_record" | "assistant" | "model") => {
+            let (at, at_ns) = parse_rfc3339(
+                event["timestamp"]
+                    .as_str()
+                    .or_else(|| event["created_at"].as_str())?,
+            )?;
+            let meta = event
+                .get("usageMetadata")
+                .or_else(|| event.get("usage"))
+                .filter(|v| v.is_object())?;
+            let input = optional_nonneg_i64(meta, "promptTokenCount").ok()?;
+            let cache_read = optional_nonneg_i64(meta, "cachedContentTokenCount").ok()?;
+            let output = optional_nonneg_i64(meta, "candidatesTokenCount").ok()?;
+            let reasoning = optional_nonneg_i64(meta, "thoughtsTokenCount").ok()?;
+            let total = optional_nonneg_i64(meta, "totalTokenCount")
+                .ok()?
+                .or_else(|| {
+                    Some(
+                        input?
+                            .checked_add(output?)?
+                            .checked_add(cache_read.unwrap_or(0))?,
+                    )
+                })?;
+            let session = event["sessionId"]
+                .as_str()
+                .or_else(|| event["session_id"].as_str())
+                .or(session_fallback)?
+                .to_string();
+            let response = event["id"]
+                .as_str()
+                .or_else(|| event["response_id"].as_str())?
+                .to_string();
+            let model = event["model"].as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            let project = event["cwd"]
+                .as_str()
+                .map(|s| crate::analytics::mask_project_label(Some(s)).0)
+                .filter(|s| s != "unknown");
+            Some(ParsedRecord {
+                session,
+                response,
+                at,
+                at_ns,
+                tokens: total,
+                complete: true,
+                input,
+                cache_read,
+                cache_write: None,
+                output,
+                reasoning,
+                model,
+                project,
+            })
+        }
+        ("opencode", "message" | "usage" | "assistant") => {
+            let (at, at_ns) = parse_rfc3339(
+                event["timestamp"]
+                    .as_str()
+                    .or_else(|| event["created_at"].as_str())?,
+            )?;
+            let tok = event.get("tokens").or_else(|| event.get("usage")).filter(|v| v.is_object())?;
+            let input = optional_nonneg_i64(tok, "input").ok()??;
+            let output = optional_nonneg_i64(tok, "output").ok()??;
+            let cache = tok.get("cache").filter(|v| v.is_object());
+            let cache_read = cache
+                .and_then(|c| optional_nonneg_i64(c, "read").ok().flatten())
+                .or_else(|| optional_nonneg_i64(tok, "cache_read").ok().flatten());
+            let cache_write = cache
+                .and_then(|c| optional_nonneg_i64(c, "write").ok().flatten())
+                .or_else(|| optional_nonneg_i64(tok, "cache_write").ok().flatten());
+            let reasoning = optional_nonneg_i64(tok, "reasoning").ok()?;
+            let total = optional_nonneg_i64(tok, "total")
+                .ok()?
+                .or_else(|| {
+                    input
+                        .checked_add(output)?
+                        .checked_add(cache_read.unwrap_or(0))?
+                        .checked_add(cache_write.unwrap_or(0))
+                })?;
+            let session = event["sessionID"]
+                .as_str()
+                .or_else(|| event["session_id"].as_str())
+                .or(session_fallback)?
+                .to_string();
+            let response = event["id"]
+                .as_str()
+                .or_else(|| event["messageID"].as_str())?
+                .to_string();
+            let model = event["modelID"]
+                .as_str()
+                .or_else(|| event["model"].as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let project = event["cwd"]
+                .as_str()
+                .or_else(|| event["directory"].as_str())
+                .map(|s| crate::analytics::mask_project_label(Some(s)).0)
+                .filter(|s| s != "unknown");
+            Some(ParsedRecord {
+                session,
+                response,
+                at,
+                at_ns,
+                tokens: total,
+                complete: true,
+                input: Some(input),
+                cache_read,
+                cache_write,
+                output: Some(output),
+                reasoning,
+                model,
+                project,
+            })
+        }
+        ("qwen" | "kimi", "assistant" | "usage" | "response") => {
+            let (at, at_ns) = parse_rfc3339(
+                event["timestamp"]
+                    .as_str()
+                    .or_else(|| event["created_at"].as_str())?,
+            )?;
+            let u = event
+                .get("usage")
+                .or_else(|| event["message"].get("usage"))
+                .filter(|v| v.is_object())?;
+            let input = optional_nonneg_i64(u, "input_tokens")
+                .ok()?
+                .or_else(|| optional_nonneg_i64(u, "prompt_tokens").ok().flatten());
+            let output = optional_nonneg_i64(u, "output_tokens")
+                .ok()?
+                .or_else(|| optional_nonneg_i64(u, "completion_tokens").ok().flatten());
+            let cache_read = optional_nonneg_i64(u, "cached_tokens")
+                .ok()?
+                .or_else(|| optional_nonneg_i64(u, "cache_read_input_tokens").ok().flatten());
+            let total = optional_nonneg_i64(u, "total_tokens")
+                .ok()?
+                .or_else(|| Some(input?.checked_add(output?)?.checked_add(cache_read.unwrap_or(0))?))?;
+            let session = event["session_id"]
+                .as_str()
+                .or_else(|| event["sessionId"].as_str())
+                .or(session_fallback)?
+                .to_string();
+            let response = event["id"]
+                .as_str()
+                .or_else(|| event["response_id"].as_str())
+                .or_else(|| event["message"]["id"].as_str())?
+                .to_string();
+            let model = event["model"]
+                .as_str()
+                .or_else(|| event["message"]["model"].as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let project = event["cwd"]
+                .as_str()
+                .map(|s| crate::analytics::mask_project_label(Some(s)).0)
+                .filter(|s| s != "unknown");
+            Some(ParsedRecord {
+                session,
+                response,
+                at,
+                at_ns,
+                tokens: total,
+                complete: true,
+                input,
+                cache_read,
+                cache_write: None,
+                output,
+                reasoning: optional_nonneg_i64(u, "reasoning_tokens").ok().flatten(),
+                model,
+                project,
             })
         }
         _ => None,
@@ -2017,6 +2284,91 @@ mod tests {
         assert_eq!(u3.status, SourceStatus::Active);
         assert_eq!(u3.today, Some(322));
         assert!(mon.failed_files.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn phase7_extended_platform_parsers_gemini_opencode_qwen_kimi() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(&dir.path().join("ext.sqlite"))?;
+        store.settings(false, || {
+            ["gemini", "opencode", "qwen", "kimi"]
+                .map(|id| Agent {
+                    id: id.into(),
+                    name: id.into(),
+                    status: "installed".into(),
+                    binary: None,
+                })
+                .to_vec()
+        })?;
+        store.select(vec!["gemini".into(), "opencode".into(), "qwen".into(), "kimi".into()])?;
+
+        let today = chrono::Local::now().date_naive().format("%Y-%m-%d").to_string();
+        let ts = format!("{today}T10:00:00+08:00");
+
+        let cases = [
+            (
+                "gemini",
+                json!({
+                    "type": "usage_record",
+                    "timestamp": ts,
+                    "sessionId": "g-s1",
+                    "id": "g-r1",
+                    "model": "gemini-2.5-pro",
+                    "cwd": "/tmp/demo-proj",
+                    "usageMetadata": {"promptTokenCount": 300, "cachedContentTokenCount": 100, "candidatesTokenCount": 50, "thoughtsTokenCount": 20, "totalTokenCount": 450}
+                }),
+                450i64,
+            ),
+            (
+                "opencode",
+                json!({
+                    "type": "message",
+                    "timestamp": ts,
+                    "sessionID": "oc-s1",
+                    "id": "oc-r1",
+                    "modelID": "claude-sonnet-4",
+                    "directory": "/tmp/oc-proj",
+                    "tokens": {"input": 200, "output": 80, "cache": {"read": 120, "write": 40}}
+                }),
+                440i64,
+            ),
+            (
+                "qwen",
+                json!({
+                    "type": "assistant",
+                    "timestamp": ts,
+                    "session_id": "q-s1",
+                    "id": "q-r1",
+                    "model": "qwen3-coder",
+                    "usage": {"prompt_tokens": 500, "completion_tokens": 100, "total_tokens": 600}
+                }),
+                600i64,
+            ),
+            (
+                "kimi",
+                json!({
+                    "type": "assistant",
+                    "timestamp": ts,
+                    "session_id": "k-s1",
+                    "id": "k-r1",
+                    "model": "kimi-k2",
+                    "usage": {"prompt_tokens": 700, "completion_tokens": 300, "total_tokens": 1000}
+                }),
+                1000i64,
+            ),
+        ];
+
+        for (id, payload, expected) in cases {
+            let root = dir.path().join(id);
+            fs::create_dir_all(&root)?;
+            fs::write(root.join("log.jsonl"), format!("{payload}\n"))?;
+            let mut mon = Monitor::default();
+            let u = mon.update(&store, id, &root)?;
+            assert_eq!(u.status, SourceStatus::Active);
+            assert_eq!(u.today, Some(expected), "failed for {id}");
+            assert_eq!(u.latest, Some(expected));
+        }
         Ok(())
     }
 }

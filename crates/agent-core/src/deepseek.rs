@@ -26,6 +26,7 @@ pub const SOURCE_WEB_OR_DESKTOP: &str = "web_or_desktop";
 
 pub fn source_display_name(code: &str) -> &'static str {
     match code {
+        crate::dsh::SOURCE => "DSH 本机日志",
         SOURCE_THIRD_PARTY_CLIENT => "第三方客户端",
         SOURCE_WEB_OR_DESKTOP => "网页/桌面聊天",
         _ => "开放平台 API",
@@ -90,6 +91,66 @@ impl MacKeychainStore {
             service: KEYCHAIN_SERVICE.to_string(),
             account: KEYCHAIN_ACCOUNT.to_string(),
         }
+    }
+}
+
+/// Cross-platform fallback credential store for Windows/Linux (owner-only file permission `0600` on Unix).
+pub struct LocalPrivateKeyFileStore {
+    path: std::path::PathBuf,
+}
+
+impl LocalPrivateKeyFileStore {
+    pub fn new(data_dir: &Path) -> Self {
+        Self {
+            path: data_dir.join(".deepseek_api_key"),
+        }
+    }
+}
+
+impl DeepSeekKeyStore for LocalPrivateKeyFileStore {
+    fn get_stored(&self) -> Result<Option<String>> {
+        match std::fs::read_to_string(&self.path) {
+            Ok(raw) => {
+                let s = raw.trim().to_string();
+                Ok((!s.is_empty()).then_some(s))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).context("读取本地凭据文件失败"),
+        }
+    }
+    fn set_stored(&self, key: &str) -> Result<()> {
+        let clean = validate_api_key(key)?;
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&self.path, format!("{clean}\n"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    }
+    fn delete_stored(&self) -> Result<()> {
+        match std::fs::remove_file(&self.path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e).context("删除本地凭据文件失败"),
+        }
+    }
+}
+
+/// Returns the platform-appropriate DeepSeek credential store (macOS Keychain on macOS,
+/// restricted local store on Windows/Linux).
+pub fn default_key_store(data_dir: &Path) -> std::sync::Arc<dyn DeepSeekKeyStore> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = data_dir;
+        std::sync::Arc::new(MacKeychainStore::new())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::sync::Arc::new(LocalPrivateKeyFileStore::new(data_dir))
     }
 }
 
@@ -723,7 +784,11 @@ pub struct ParsedDeepSeekRecord {
     pub tokens: i64,
     pub input: Option<i64>,
     pub cache_read: Option<i64>,
+    pub cache_write: Option<i64>,
     pub output: Option<i64>,
+    pub reasoning: Option<i64>,
+    pub model: Option<String>,
+    pub project: Option<String>,
     pub source_code: &'static str,
     pub is_final: bool,
 }
@@ -1417,6 +1482,26 @@ fn parse_single_event(
             .unwrap_or(SOURCE_THIRD_PARTY_CLIENT)
             .to_string();
         let is_final = detect_is_final(obj, Some(p), event_type);
+        let model = first_nonempty_str(obj, Some(p), MODEL_KEYS).map(String::from);
+        let project = first_nonempty_str(obj, Some(p), &["cwd", "project", "workspace"])
+            .map(|c| crate::analytics::mask_project_label(Some(c)).0)
+            .filter(|s| s != "unknown");
+        let cache_write = usage
+            .as_object()
+            .and_then(|u| nonneg_i64(u, "cache_creation_input_tokens"));
+        let reasoning = usage.as_object().and_then(|u| {
+            nonneg_i64(u, "reasoning_tokens")
+                .or_else(|| {
+                    u.get("output_tokens_details")
+                        .and_then(|d| d.as_object())
+                        .and_then(|d| nonneg_i64(d, "reasoning_tokens"))
+                })
+                .or_else(|| {
+                    u.get("completion_tokens_details")
+                        .and_then(|d| d.as_object())
+                        .and_then(|d| nonneg_i64(d, "reasoning_tokens"))
+                })
+        });
         return EventParseOutcome::Accepted(ParsedDeepSeekRecord {
             session,
             response_id,
@@ -1425,7 +1510,11 @@ fn parse_single_event(
             tokens,
             input,
             cache_read,
+            cache_write,
             output,
+            reasoning,
+            model,
+            project,
             source_code: SOURCE_THIRD_PARTY_CLIENT,
             is_final,
         });
@@ -1471,6 +1560,20 @@ fn parse_single_event(
             .unwrap_or(SOURCE_THIRD_PARTY_CLIENT)
             .to_string();
         let is_final = detect_is_final(obj, Some(m), event_type);
+        let model = first_nonempty_str(obj, Some(m), MODEL_KEYS).map(String::from);
+        let project = first_nonempty_str(obj, Some(m), &["cwd", "project", "workspace"])
+            .map(|c| crate::analytics::mask_project_label(Some(c)).0)
+            .filter(|s| s != "unknown");
+        let cache_write = usage
+            .as_object()
+            .and_then(|u| nonneg_i64(u, "cache_creation_input_tokens"));
+        let reasoning = usage.as_object().and_then(|u| {
+            nonneg_i64(u, "reasoning_tokens").or_else(|| {
+                u.get("completion_tokens_details")
+                    .and_then(|d| d.as_object())
+                    .and_then(|d| nonneg_i64(d, "reasoning_tokens"))
+            })
+        });
         return EventParseOutcome::Accepted(ParsedDeepSeekRecord {
             session,
             response_id,
@@ -1479,7 +1582,11 @@ fn parse_single_event(
             tokens,
             input,
             cache_read,
+            cache_write,
             output,
+            reasoning,
+            model,
+            project,
             source_code: SOURCE_THIRD_PARTY_CLIENT,
             is_final,
         });
@@ -1555,6 +1662,26 @@ fn parse_single_event(
         .to_string();
 
     let is_final = detect_is_final(obj, inner_resp, event_type);
+    let model = first_nonempty_str(obj, inner_resp, MODEL_KEYS).map(String::from);
+    let project = first_nonempty_str(obj, inner_resp, &["cwd", "project", "workspace"])
+        .map(|c| crate::analytics::mask_project_label(Some(c)).0)
+        .filter(|s| s != "unknown");
+    let cache_write = usage
+        .as_object()
+        .and_then(|u| nonneg_i64(u, "cache_creation_input_tokens"));
+    let reasoning = usage.as_object().and_then(|u| {
+        nonneg_i64(u, "reasoning_tokens")
+            .or_else(|| {
+                u.get("completion_tokens_details")
+                    .and_then(|d| d.as_object())
+                    .and_then(|d| nonneg_i64(d, "reasoning_tokens"))
+            })
+            .or_else(|| {
+                u.get("output_tokens_details")
+                    .and_then(|d| d.as_object())
+                    .and_then(|d| nonneg_i64(d, "reasoning_tokens"))
+            })
+    });
 
     EventParseOutcome::Accepted(ParsedDeepSeekRecord {
         session,
@@ -1564,7 +1691,11 @@ fn parse_single_event(
         tokens,
         input,
         cache_read,
+        cache_write,
         output,
+        reasoning,
+        model,
+        project,
         source_code,
         is_final,
     })
@@ -1956,18 +2087,44 @@ pub fn import_usage_records(
     }
 
     for rec in batch.records {
-        let existing: Option<(i64, bool, bool, i64)> = tx
+        let existing: Option<(i64, bool, bool, i64, String)> = tx
             .query_row(
-                "SELECT tokens, complete, deepseek_checked, COALESCE(at_ns, at * 1000000000) FROM usage
+                "SELECT tokens, complete, deepseek_checked, COALESCE(at_ns, at * 1000000000),
+                        COALESCE(source_label, 'open_platform_api')
+                 FROM usage
                  WHERE provider='deepseek' AND response=?1
                  ORDER BY complete DESC, tokens DESC LIMIT 1",
                 [&rec.response_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()?;
 
         let mut prior_verified = 0;
-        if let Some((tokens, complete, checked, at_ns)) = existing {
+        if let Some((tokens, complete, checked, at_ns, ref existing_src)) = existing {
+            if existing_src.as_str() == crate::dsh::SOURCE && complete && rec.is_final && rec.tokens != tokens
+            {
+                // Manual import vs DSH auto-sync value conflict: never sum or mechanically take max.
+                let now_sec = chrono::Utc::now().timestamp();
+                tx.execute(
+                    "INSERT OR REPLACE INTO usage_conflicts(
+                        provider, response, chosen_tokens, chosen_source,
+                        conflicting_tokens, conflicting_source, reason, detected_at
+                     ) VALUES('deepseek',?1,?2,'dsh',?3,?4,?5,?6)",
+                    params![
+                        &rec.response_id,
+                        tokens,
+                        rec.tokens,
+                        rec.source_code,
+                        format!(
+                            "DSH 自动同步（{}）与手动导入（{}）对同一响应记录了不同数值，缺少终态或先后覆盖证据，已保留原记录未叠加",
+                            tokens, rec.tokens
+                        ),
+                        now_sec
+                    ],
+                )?;
+                duplicates += 1;
+                continue;
+            }
             let upgrade = rec.is_final && !complete;
             let larger = rec.is_final == complete && rec.tokens > tokens;
             // A confirmed final chunk may be smaller than a previously
@@ -1981,8 +2138,14 @@ pub fn import_usage_records(
                 // Confirming an unchanged total must not discard its breakdown
                 // or allow a later replay to lower the verified amount.
                 tx.execute(
-                    "UPDATE usage SET deepseek_checked=1 WHERE provider='deepseek' AND response=?1",
-                    [&rec.response_id],
+                    "UPDATE usage
+                     SET deepseek_checked=1,
+                         model=COALESCE(model, ?2),
+                         project=COALESCE(project, ?3),
+                         cache_write_tokens=COALESCE(cache_write_tokens, ?4),
+                         reasoning_tokens=COALESCE(reasoning_tokens, ?5)
+                     WHERE provider='deepseek' AND response=?1",
+                    params![&rec.response_id, rec.model, rec.project, rec.cache_write, rec.reasoning],
                 )?;
             }
             if !upgrade && !larger && !(correct_old_chunk && rec.tokens < tokens) {
@@ -2001,9 +2164,10 @@ pub fn import_usage_records(
         tx.execute(
             "INSERT INTO usage(
                 provider,session,response,at,tokens,at_ns,complete,input_tokens,
-                cache_read_tokens,output_tokens,legacy,input_at_ns,cache_read_at_ns,
+                cache_read_tokens,cache_write_tokens,output_tokens,reasoning_tokens,
+                model,project,legacy,input_at_ns,cache_read_at_ns,
                 output_at_ns,source_label,deepseek_checked
-             ) VALUES('deepseek',?1,?2,?3,?4,?5,?6,?7,?8,?9,0,?5,?5,?5,?10,1)",
+             ) VALUES('deepseek',?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,0,?5,?5,?5,?14,1)",
             params![
                 rec.session,
                 rec.response_id,
@@ -2013,7 +2177,11 @@ pub fn import_usage_records(
                 rec.is_final,
                 rec.input,
                 rec.cache_read,
+                rec.cache_write,
                 rec.output,
+                rec.reasoning,
+                rec.model,
+                rec.project,
                 rec.source_code
             ],
         )?;
@@ -2037,6 +2205,9 @@ pub fn import_usage_records(
         total_tokens_imported = total_tokens_imported.saturating_add(rec.tokens - prior_verified);
     }
 
+    if imported > 0 || updated > 0 || in_progress > 0 {
+        Store::bump_usage_data_version_tx(&tx)?;
+    }
     tx.commit()?;
     Ok(DeepSeekImportResult {
         imported,
@@ -2068,7 +2239,11 @@ pub fn usage_source_summaries(store: &Store) -> Result<Vec<DeepSeekSourceSummary
     let mut grouped: BTreeMap<&'static str, (i64, i64)> = BTreeMap::new();
     for row in rows {
         let (raw_src, cnt, toks) = row?;
-        let norm = normalize_source_code(Some(&raw_src), SOURCE_OPEN_PLATFORM_API);
+        let norm = if raw_src == crate::dsh::SOURCE {
+            crate::dsh::SOURCE
+        } else {
+            normalize_source_code(Some(&raw_src), SOURCE_OPEN_PLATFORM_API)
+        };
         let entry = grouped.entry(norm).or_insert((0, 0));
         entry.0 += cnt;
         entry.1 = entry.1.saturating_add(toks);

@@ -8,9 +8,17 @@ import {
 } from "react";
 import { createRoot } from "react-dom/client";
 import { invoke } from "@tauri-apps/api/core";
-import { HistoryView, localDateKey, type TokenParts } from "./HistoryView";
+import { HistoryView, localDateKey, type Granularity, type TokenParts } from "./HistoryView";
 import { DesktopSettings, desktopAvailable, menuOrder, useDesktop } from "./DesktopSettings";
-import { quotaTone, type AlertOptions } from "./alerts";
+import { quotaTone, selectFocusWindow, type AlertOptions } from "./alerts";
+import {
+  formatExactTokensLabel,
+  formatShortDateRange,
+  formatTokenCompact as formatCompactTokens,
+} from "./format";
+import { ReconcileModal } from "./ReconcileModal";
+import { DataManageView } from "./DataManageView";
+import { getProviderSpec, isDiscoveryOnlyProvider } from "./providers";
 import "./style.css";
 
 type Agent = {
@@ -22,6 +30,8 @@ type Agent = {
 type Settings = { agents: Agent[]; enabled: string[]; confirmed: boolean };
 type SourceStatus = "active" | "partial" | "waiting";
 type Usage = {
+  deepseek_sources?: DeepSeekSourceSummary[] | null;
+  dsh_revision?: string | null;
   today: number | null;
   today_complete_steps: number;
   today_incomplete_steps: number;
@@ -133,6 +143,11 @@ type DailyActivityPoint = {
 };
 type DashboardStats = {
   provider: string | null;
+  today_date?: string;
+  month_start?: string;
+  month_end?: string;
+  day30_start?: string;
+  day30_end?: string;
   tokens_1d: number | null;
   steps_1d: number;
   incomplete_steps_1d: number;
@@ -144,6 +159,8 @@ type DashboardStats = {
   steps_total: number;
   incomplete_steps_total: number;
   legacy_steps_total: number;
+  future_steps?: number;
+  future_tokens?: number;
   daily_30d: DailyActivityPoint[];
   heatmap: DailyActivityPoint[];
   heatmap_prior_tokens: number;
@@ -175,32 +192,21 @@ type PendingAction = "idle" | "initial" | "rescan" | "save";
 type ActivityKind = "verified" | "zero" | "incomplete" | "legacy" | "empty";
 type QuotaTone = "healthy" | "warn" | "danger" | "muted";
 
-const USAGE_PROVIDERS = new Set(["codex", "claude", "antigravity", "deepseek"]);
-const QUOTA_PROVIDERS = new Set(["codex", "antigravity", "deepseek"]);
-const supportsLocalUsage = (id: string) => USAGE_PROVIDERS.has(id);
-const supportsQuota = (id: string) => QUOTA_PROVIDERS.has(id);
+const supportsLocalUsage = (id: string) => getProviderSpec(id).supportsLocalUsage;
+const supportsQuota = (id: string) => getProviderSpec(id).supportsOnlineQuota;
 const hasTauriRuntime = () =>
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
-const SHORT_NAME: Record<string, string> = {
-  codex: "Codex",
-  antigravity: "Antigravity",
-  claude: "Claude",
-  deepseek: "DeepSeek",
-  qwen: "Qwen",
-  kimi: "Kimi",
-  trae: "Trae",
-  cursor: "Cursor",
-  gemini: "Gemini",
+const shortName = (agent: Agent) => {
+  const spec = getProviderSpec(agent.id);
+  return spec.id === agent.id ? spec.shortName : agent.name;
 };
-
-const shortName = (agent: Agent) => SHORT_NAME[agent.id] ?? agent.name;
 
 const statusText = (a: Agent, dsStatus?: DeepSeekStatus | null) => {
   if (a.id === "deepseek") {
     if (dsStatus?.configured) return "已配置";
     if (dsStatus?.desktop_installed) return "仅桌面端";
-    if (a.status === "data") return "已导入记录";
+    if (a.status === "data") return "本地记录";
     if (a.status === "installed") return "已检测到";
     return "未连接 API";
   }
@@ -215,26 +221,20 @@ const statusText = (a: Agent, dsStatus?: DeepSeekStatus | null) => {
 };
 
 const capability = (id: string, dsStatus?: DeepSeekStatus | null) => {
-  if (id === "codex") return "本机 Token · 在线账号与模型限额";
-  if (id === "claude") return "本机对话日志 Token · 离线统计";
-  if (id === "antigravity")
-    return "本机对话日志 Token · 官方 CLI 实时额度 / statusLine 快照";
   if (id === "deepseek") {
-    if (dsStatus?.configured && dsStatus?.desktop_installed) {
-      return "官方 API 余额 · 已检测到桌面端 · 支持导入可核验用量";
-    }
     if (dsStatus?.configured) {
-      return "官方 API 余额 · 支持导入可核验用量";
+      return "官方 API 余额 · DSH 本机日志与手动导入";
     }
     if (dsStatus?.desktop_installed) {
       return "已检测到 DeepSeek 桌面端（仅桌面端无余额接口，连接 API 后可查余额）";
     }
     if ((dsStatus?.usage_sources.length ?? 0) > 0) {
-      return "已导入可核验用量记录 · 连接 DeepSeek API 后可查余额";
+      return "已有本地用量记录 · 连接 DeepSeek API 后可查余额";
     }
-    return "连接 DeepSeek API 查看实时余额 · 支持导入可核验用量记录";
+    return "DSH 本机日志与手动导入 · 连接 DeepSeek API 后可查余额";
   }
-  return "已发现平台 · 用量与限额来源待验证";
+  const spec = getProviderSpec(id);
+  return `${spec.logSourceNote} · ${spec.quotaSourceNote}`;
 };
 
 function formatCurrencyAmount(currency: string, rawAmount: string): string {
@@ -296,23 +296,6 @@ function describeDeepSeekBalance(q: Quota | null) {
     compactJoined: "余额待读取",
     tone: "muted" as QuotaTone,
   };
-}
-
-function formatCompactTokens(n: number | null | undefined): string {
-  if (n == null || !Number.isFinite(n)) return "—";
-  if (n >= 1_000_000_000) {
-    const val = n / 1_000_000_000;
-    return `${val >= 100 ? val.toFixed(0) : val.toFixed(1)}B`;
-  }
-  if (n >= 1_000_000) {
-    const val = n / 1_000_000;
-    return `${val >= 100 ? val.toFixed(0) : val.toFixed(1)}M`;
-  }
-  if (n >= 10_000) {
-    const val = n / 1_000;
-    return `${val >= 100 ? val.toFixed(0) : val.toFixed(1)}K`;
-  }
-  return Math.round(n).toLocaleString();
 }
 
 function formatClockHMS(seconds: number): string {
@@ -451,7 +434,7 @@ function windowPillTitle(w: WindowData): string {
 }
 
 function formatResetShort(seconds: number): string {
-  if (seconds <= 0) return "即将重置";
+  if (seconds <= 0) return "待确认";
   const d = Math.floor(seconds / 86400);
   const h = Math.floor(seconds / 3600) % 24;
   const m = Math.floor(seconds / 60) % 60;
@@ -461,7 +444,7 @@ function formatResetShort(seconds: number): string {
 }
 
 function formatResetPill(seconds: number): string {
-  if (seconds <= 0) return "即将重置";
+  if (seconds <= 0) return "待确认";
   const d = Math.floor(seconds / 86400);
   const h = Math.floor(seconds / 3600) % 24;
   const m = Math.floor(seconds / 60) % 60;
@@ -498,26 +481,50 @@ function pickDefaultWindowIndex(windows: WindowData[]): number {
   return bestIdx;
 }
 
+function redactSensitiveText(raw: string, privacyMode: boolean): string {
+  if (!privacyMode || !raw) return raw;
+  return raw
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "[账号已隐藏]")
+    .replace(/\/Users\/[^\s"'`<>|:,;)]+/g, "[本机路径已隐藏]")
+    .replace(/\/home\/[^\s"'`<>|:,;)]+/g, "[本机路径已隐藏]")
+    .replace(/[A-Za-z]:\\[^\s"'`<>|:,;)]+/g, "[本机路径已隐藏]");
+}
+
 function resolveSelectedWindow(
   windows: WindowData[],
   savedKey: string | undefined,
 ): WindowData | null {
   if (windows.length === 0) return null;
-  if (savedKey) {
+  if (savedKey && savedKey !== "tightest") {
     const match = windows.find((w) => windowStableKey(w) === savedKey);
     if (match) return match;
+  }
+  if (savedKey === "tightest") {
+    const picked = selectFocusWindow(windows, "tightest");
+    if (picked) return picked;
   }
   return windows[pickDefaultWindowIndex(windows)] ?? windows[0];
 }
 
-function describeWindowValue(w: WindowData, alerts: AlertOptions) {
+function describeWindowValue(
+  w: WindowData,
+  alerts: AlertOptions,
+  displayMode: "remaining" | "used" = "remaining",
+) {
   const isDisabled = Boolean(w.disabled);
   const remPct = windowRemainingPercent(w);
   const amount = windowRemainingAmount(w);
   const unit = w.unit?.trim() ?? "";
   const usedPct =
     remPct != null ? Math.max(0, Math.min(100, 100 - remPct)) : null;
-  const hasProgressBar = remPct != null;
+  const displayPct =
+    isDisabled || remPct == null
+      ? null
+      : displayMode === "used"
+        ? usedPct
+        : remPct;
+  const hasProgressBar = !isDisabled && displayPct != null;
+  // Alert severity ALWAYS follows remaining quota regardless of display mode.
   const tone: QuotaTone = isDisabled
     ? "muted"
     : remPct != null
@@ -530,25 +537,33 @@ function describeWindowValue(w: WindowData, alerts: AlertOptions) {
   let heroPrimary = "未提供";
   let heroUnit = "";
   let compactValue = "未提供";
+  let secondaryText: string | null = null;
+  const progressLabel = displayMode === "used" ? "已用额度" : "剩余额度";
 
-  if (remPct != null) {
-    heroPrimary = `${formatPercent(remPct)}%`;
-    heroUnit = amountLabel ? `剩余（${amountLabel}）` : "剩余";
-    compactValue = `${formatPercent(remPct)}%`;
+  if (isDisabled) {
+    heroPrimary = "已停用";
+    heroUnit = "";
+    compactValue = "已停用";
+  } else if (remPct != null && displayPct != null) {
+    const modeWord = displayMode === "used" ? "已用" : "剩余";
+    heroPrimary = `${formatPercent(displayPct)}%`;
+    heroUnit = amountLabel ? `${modeWord}（${amountLabel}）` : modeWord;
+    compactValue = `${formatPercent(displayPct)}%`;
+    secondaryText =
+      displayMode === "used"
+        ? `剩余 ${formatPercent(remPct)}%`
+        : `已用 ${formatPercent(usedPct ?? 0)}%`;
   } else if (amount != null) {
     heroPrimary = amount.toLocaleString();
     heroUnit = unit ? `${unit} 剩余` : "剩余";
     compactValue = amountLabel;
-  } else if (isDisabled) {
-    heroPrimary = "已停用";
-    heroUnit = "";
-    compactValue = "已停用";
   }
 
   return {
     isDisabled,
     remPct,
     usedPct,
+    displayPct,
     amount,
     unit,
     hasProgressBar,
@@ -556,6 +571,8 @@ function describeWindowValue(w: WindowData, alerts: AlertOptions) {
     heroPrimary,
     heroUnit,
     compactValue,
+    secondaryText,
+    progressLabel,
   };
 }
 
@@ -572,6 +589,7 @@ function describeActivity(
   verifiedSteps: number,
   incompleteSteps: number,
   legacySteps: number,
+  emptyIsZero = false,
 ): ActivitySummary {
   const caveatParts: string[] = [];
   if (incompleteSteps > 0) caveatParts.push(`另有 ${incompleteSteps} 步不完整`);
@@ -609,6 +627,9 @@ function describeActivity(
       caveatShort: "仅有旧版记录",
       hasCaveat: true,
     };
+  }
+  if (emptyIsZero) {
+    return { kind: "zero", compact: "0", detail: "本机此期间未记录 DeepSeek 用量", caveatShort: "本机无新增", hasCaveat: false };
   }
   return {
     kind: "empty",
@@ -801,7 +822,9 @@ function intensityLevel(value: number, max: number): number {
 function TrendBand({
   stats,
   todaySummary,
+  emptyIsZero = false,
 }: {
+  emptyIsZero?: boolean;
   stats: DashboardStats | null;
   todaySummary: ActivitySummary;
 }) {
@@ -819,8 +842,9 @@ function TrendBand({
       stats?.steps_30d ?? 0,
       inc,
       leg,
+      emptyIsZero,
     );
-  }, [points, stats]);
+  }, [points, stats, emptyIsZero]);
 
   const hovered = hoveredIdx != null ? points[hoveredIdx] ?? null : null;
   const hoveredSummary = hovered
@@ -1293,6 +1317,44 @@ function ActivityHeatmap({
           ))}
         </div>
       )}
+
+      {/* Item 35: Heatmap legend & expandable activity summary */}
+      <div className="hm-footer-bar">
+        <div className="hm-legend" aria-label="热力图图例">
+          <span><i className="hm-swatch hm-lvl-0" /> 无记录</span>
+          <span><i className="hm-swatch hm-zero" /> 明确为 0</span>
+          <span>低</span>
+          <i className="hm-swatch hm-lvl-1" />
+          <i className="hm-swatch hm-lvl-2" />
+          <i className="hm-swatch hm-lvl-3" />
+          <i className="hm-swatch hm-lvl-4" />
+          <span>高</span>
+        </div>
+        {stats && (
+          <details className="hm-summary-details">
+            <summary>展开统计摘要</summary>
+            {(() => {
+              const pastDays = (stats.heatmap ?? []).filter((d) => !d.is_future);
+              const activeDays = pastDays.filter((d) => d.verified_steps > 0 && d.tokens > 0);
+              const sumActive = activeDays.reduce((s, d) => s + d.tokens, 0);
+              const avg = activeDays.length > 0 ? Math.round(sumActive / activeDays.length) : 0;
+              const peak = activeDays.reduce<DailyActivityPoint | null>(
+                (best, d) => (!best || d.tokens > best.tokens ? d : best),
+                null,
+              );
+              return (
+                <div className="hm-summary-pills">
+                  <span>活跃天数：<b>{activeDays.length}</b> / {pastDays.length} 天</span>
+                  <span title={formatExactTokensLabel(avg)}>活跃日均：<b>{formatCompactTokens(avg)}</b></span>
+                  <span title={peak ? formatExactTokensLabel(peak.tokens) : undefined}>
+                    峰值日：<b>{peak ? `${peak.date} (${formatCompactTokens(peak.tokens)})` : "—"}</b>
+                  </span>
+                </div>
+              );
+            })()}
+          </details>
+        )}
+      </div>
     </section>
   );
 }
@@ -1304,6 +1366,7 @@ function menuSnapshot(
   usage: Record<string, Usage>,
   stats: DashboardStats | null,
   now: number,
+  displayMode: "remaining" | "used" = "remaining",
 ) {
   const visible = menuOrder(agents, options.order).filter(a => !options.hidden.includes(a.id));
   const groups = visible.map(agent => {
@@ -1317,6 +1380,10 @@ function menuSnapshot(
     let note = state?.err ? "查询失败" : "";
     if (cached) note = state?.err ? "查询失败 · 上次数据" : "上次数据";
     else if (state?.busy) note = "更新中…";
+    const u = usage[id];
+    const todayTokens = u
+      ? describeActivity(u.today, u.today_complete_steps, u.today_incomplete_steps, u.today_legacy_steps).compact
+      : "—";
     if (id === "deepseek") {
       const balance = describeDeepSeekBalance(quota);
       if (!cached && balance.apiAvailable === false) note = "API 不可调用";
@@ -1324,21 +1391,27 @@ function menuSnapshot(
         rows.push({ name: b.currency + " 剩余金额", value: formatCurrencyAmount(b.currency, b.total_balance) });
       }
       if (!rows.length) rows.push({ name: "剩余金额", value: "—" });
+      rows.push({ name: "今日 Token", value: todayTokens });
     } else if (windows.length) {
       for (const w of windows) {
-        const desc = describeWindowValue(w, options.alerts);
+        const desc = describeWindowValue(w, options.alerts, displayMode);
         const reset = w.reset && !w.disabled ? formatResetShort(w.reset - now) : "";
         const amount = w.disabled ? "已停用" : desc.compactValue;
-        rows.push({ name: windowTitle(w), value: amount, reset, tone: desc.tone, percent: w.disabled ? null : desc.remPct });
+        const pct = w.disabled ? null : (displayMode === "used" ? desc.usedPct : desc.remPct);
+        rows.push({
+          name: `${windowTitle(w)}${displayMode === "used" ? "（已用）" : ""}`,
+          value: amount,
+          reset,
+          tone: desc.tone,
+          percent: pct,
+        });
       }
+      rows.push({ name: "今日 Token", value: todayTokens });
     } else {
-      const u = usage[id];
-      const tokens = u ? describeActivity(u.today, u.today_complete_steps,
-        u.today_incomplete_steps, u.today_legacy_steps).compact : "—";
-      rows.push({ name: "今日 Token", value: tokens });
+      rows.push({ name: "今日 Token", value: todayTokens });
       if (supportsQuota(id)) note ||= "暂无额度";
     }
-    return { name, note, rows };
+    return { id, name, note, rows };
   });
   const today = formatCompactTokens(stats?.tokens_1d);
   return JSON.stringify({
@@ -1361,8 +1434,33 @@ function App() {
     tab: "overview",
   });
   const [activityMode, setActivityMode] = useState<ActivityMode>("daily");
+  const [reconcileTarget, setReconcileTarget] = useState<{
+    provider: string | null;
+    rangeStart: string | null;
+    rangeEnd: string | null;
+  } | null>(null);
   const [selectedWindowKeyByProvider, setSelectedWindowKeyByProvider] =
-    useState<Record<string, string>>({});
+    useState<Record<string, string>>(() => {
+      try {
+        return JSON.parse(window.localStorage.getItem("agent-use-focus-pools") || "{}");
+      } catch {
+        return {};
+      }
+    });
+  useEffect(() => {
+    window.localStorage.setItem(
+      "agent-use-focus-pools",
+      JSON.stringify(selectedWindowKeyByProvider),
+    );
+  }, [selectedWindowKeyByProvider]);
+  const [dashboardDataVer, setDashboardDataVer] = useState<number>(0);
+  const [scanProg, setScanProg] = useState<{
+    active: boolean;
+    paused: boolean;
+    total_files: number;
+    completed_files: number;
+    error_files: number;
+  } | null>(null);
 
   const [pinned, setPinned] = useState(false);
   const [compact, setCompact] = useState(false);
@@ -1376,6 +1474,21 @@ function App() {
   const [error, setError] = useState("");
   const [newIds, setNewIds] = useState<string[]>([]);
   const [historyProvider, setHistoryProvider] = useState<string | null>(null);
+  const [historyGranularity, setHistoryGranularity] = useState<Granularity | null>(null);
+  const [privacyMode, setPrivacyMode] = useState<boolean>(() => {
+    return window.localStorage.getItem("agent-use-privacy") === "1";
+  });
+  const [quotaDisplayMode, setQuotaDisplayMode] = useState<"remaining" | "used">(() => {
+    return window.localStorage.getItem("agent-use-quota-mode") === "used" ? "used" : "remaining";
+  });
+  const [unsavedLeavePrompt, setUnsavedLeavePrompt] = useState(false);
+
+  useEffect(() => {
+    window.localStorage.setItem("agent-use-privacy", privacyMode ? "1" : "0");
+  }, [privacyMode]);
+  useEffect(() => {
+    window.localStorage.setItem("agent-use-quota-mode", quotaDisplayMode);
+  }, [quotaDisplayMode]);
 
   // Live collector maps (kept alive across tab switches & compact mode!)
   const [usageMap, setUsageMap] = useState<Record<string, Usage>>({});
@@ -1665,16 +1778,24 @@ function App() {
   const enabledKey = (settings?.enabled ?? []).join(",");
   const confirmed = settings?.confirmed ?? false;
 
-  // Poll local usage only for enabled platforms with epoch guard.
-  const pollUsageAll = useCallback(async () => {
+  const usageInFlightRef = useRef<Promise<void> | null>(null);
+  const usageReqSeqRef = useRef<Record<string, number>>({});
+
+  // Poll local usage only for enabled platforms with epoch, sequence, and single-flight coalescing (Item 13).
+  const pollUsageAll = useCallback(async (force = false) => {
     if (!settings?.confirmed) return;
+    if (usageInFlightRef.current && !force) {
+      return usageInFlightRef.current;
+    }
     const targets = chosen.filter((a) => supportsLocalUsage(a.id));
 
-    await Promise.all(
+    const run = Promise.all(
       targets.map(async (agent) => {
         const isEnabled = enabledSetRef.current.has(agent.id);
         const isDbHistory = agent.status === "history";
         const reqEpoch = providerEpochRef.current[agent.id] ?? 0;
+        const reqSeq = (usageReqSeqRef.current[agent.id] ?? 0) + 1;
+        usageReqSeqRef.current[agent.id] = reqSeq;
 
         if (!isEnabled) return;
 
@@ -1683,7 +1804,8 @@ function App() {
             const u = await invoke<Usage>("saved_usage", { id: agent.id });
             if (
               !enabledSetRef.current.has(agent.id) ||
-              (providerEpochRef.current[agent.id] ?? 0) !== reqEpoch
+              (providerEpochRef.current[agent.id] ?? 0) !== reqEpoch ||
+              usageReqSeqRef.current[agent.id] !== reqSeq
             ) {
               return;
             }
@@ -1697,7 +1819,8 @@ function App() {
           } catch (e) {
             if (
               !enabledSetRef.current.has(agent.id) ||
-              (providerEpochRef.current[agent.id] ?? 0) !== reqEpoch
+              (providerEpochRef.current[agent.id] ?? 0) !== reqEpoch ||
+              usageReqSeqRef.current[agent.id] !== reqSeq
             ) {
               return;
             }
@@ -1707,10 +1830,14 @@ function App() {
         }
 
         try {
-          const u = await invoke<Usage>("local_usage", { id: agent.id });
+          const u = await invoke<Usage>("local_usage", {
+            id: agent.id,
+            force: force || undefined,
+          });
           if (
             !enabledSetRef.current.has(agent.id) ||
-            (providerEpochRef.current[agent.id] ?? 0) !== reqEpoch
+            (providerEpochRef.current[agent.id] ?? 0) !== reqEpoch ||
+            usageReqSeqRef.current[agent.id] !== reqSeq
           ) {
             return;
           }
@@ -1733,7 +1860,8 @@ function App() {
         } catch (e) {
           if (
             !enabledSetRef.current.has(agent.id) ||
-            (providerEpochRef.current[agent.id] ?? 0) !== reqEpoch
+            (providerEpochRef.current[agent.id] ?? 0) !== reqEpoch ||
+            usageReqSeqRef.current[agent.id] !== reqSeq
           ) {
             return;
           }
@@ -1741,7 +1869,16 @@ function App() {
           setUsageStates((prev) => ({ ...prev, [agent.id]: "error" }));
         }
       }),
-    );
+    ).then(() => undefined);
+
+    usageInFlightRef.current = run;
+    try {
+      await run;
+    } finally {
+      if (usageInFlightRef.current === run) {
+        usageInFlightRef.current = null;
+      }
+    }
   }, [settings, chosen]);
 
   useEffect(() => {
@@ -1772,12 +1909,14 @@ function App() {
   const reportQuota = useCallback((id: string, failures: number, result?: QuotaRefreshResult) => {
     const q = result?.quota;
     const yuan = q?.balances?.find(b => ["CNY", "RMB"].includes(b.currency.toUpperCase()));
+    const usd = q?.balances?.find(b => b.currency.toUpperCase() === "USD");
     checkAlerts(id, {
-      provider: SHORT_NAME[id] ?? id,
+      provider: getProviderSpec(id).shortName,
       account: q?.account_id || q?.account || id,
       failures,
       live: Boolean(result?.fresh && q && q.source_kind === "live_query"),
       yuan: yuan ? Number(yuan.total_balance) : undefined,
+      usd: usd ? Number(usd.total_balance) : undefined,
       windows: (q?.windows ?? []).flatMap(w => {
         const percent = windowRemainingPercent(w);
         return w.disabled || percent == null ? [] : [
@@ -2042,7 +2181,11 @@ function App() {
       }
       const seq = (statsReqSeqRef.current[tabKey] ?? 0) + 1;
       statsReqSeqRef.current[tabKey] = seq;
-      const day = localDateKey();
+      const tzNow =
+        typeof Intl !== "undefined"
+          ? Intl.DateTimeFormat().resolvedOptions().timeZone ?? ""
+          : "";
+      const day = `${localDateKey()}@${tzNow}`;
       const providerArg = tabKey === "overview" ? null : tabKey;
 
       setStatsByKey((prev) => ({
@@ -2080,24 +2223,82 @@ function App() {
     [confirmed],
   );
 
-  // The local calendar advances even when no new usage arrives.
-  const dashboardDay = localDateKey(new Date(now * 1000));
+  // The local calendar or timezone advances even when no new usage arrives.
+  const localTz =
+    typeof Intl !== "undefined"
+      ? Intl.DateTimeFormat().resolvedOptions().timeZone ?? ""
+      : "";
+  const dashboardDay = `${localDateKey(new Date(now * 1000))}@${localTz}`;
   const usageSig = useMemo(
     () =>
       Object.entries(usageMap)
-        .map(([k, v]) => `${k}:${v.today ?? "n"}:${v.latest_at ?? 0}`)
+        .map(([k, v]) => `${k}:${v.today ?? "n"}:${v.latest_at ?? 0}:${v.dsh_revision ?? ""}`)
         .sort()
         .join("|"),
     [usageMap],
   );
 
+  // Poll lightweight DB data version + DSH scan progress (Items 11 & 15)
+  useEffect(() => {
+    if (!confirmed) return;
+    let active = true;
+    const check = async () => {
+      try {
+        const ver = await invoke<number>("usage_data_version");
+        if (active) setDashboardDataVer((prev) => (prev === ver ? prev : ver));
+      } catch {
+        // ignore
+      }
+      if (enabledSetRef.current.has("deepseek")) {
+        try {
+          const sp = await invoke<{
+            active: boolean;
+            paused: boolean;
+            total_files: number;
+            completed_files: number;
+            error_files: number;
+          }>("scan_progress");
+          if (active) setScanProg(sp);
+        } catch {
+          // ignore
+        }
+      }
+    };
+    void check();
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") void check();
+    }, 2000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [confirmed, enabledKey]);
+
   useEffect(() => {
     void fetchDashboardStats(activeTab);
     if (desktopAvailable && activeTab !== "overview") void fetchDashboardStats("overview");
-  }, [activeTab, enabledKey, usageSig, dashboardDay, fetchDashboardStats]);
+  }, [activeTab, enabledKey, usageSig, dashboardDay, dashboardDataVer, fetchDashboardStats]);
+
+  // Background budget alert evaluation driven by usage/data changes & alert preference changes
+  // (never requires opening EconomicsView, respects global toggle & quiet hours, deduplicated).
+  useEffect(() => {
+    if (!confirmed) return;
+    void desktop.checkBudgetAlerts();
+  }, [
+    confirmed,
+    enabledKey,
+    usageSig,
+    dashboardDay,
+    dashboardDataVer,
+    desktop.options.alerts.enabled,
+    desktop.options.alerts.quiet,
+    desktop.options.alerts.start,
+    desktop.options.alerts.end,
+    desktop.checkBudgetAlerts,
+  ]);
 
   const handleManualRefresh = useCallback(async (all = false, trigger: "manual" | "auto" = "manual") => {
-    await pollUsageAll();
+    await pollUsageAll(trigger === "manual");
     if (all || activeTab === "overview") {
       const enabledQuotaIds = chosen.filter(a => a.status !== "history" && supportsQuota(a.id)
         && (a.id !== "deepseek" || deepseekConfigured)).map(a => a.id);
@@ -2381,11 +2582,40 @@ function App() {
   const overview = statsByKey.overview;
   const menuPayload = desktopAvailable ? menuSnapshot(
     confirmed ? orderedTabs : [], desktop.options, quotaMap, usageMap,
-    overview?.day === dashboardDay ? overview.data : null, now,
+    overview?.day === dashboardDay ? overview.data : null, now, quotaDisplayMode,
   ) : "";
   useEffect(() => {
     if (menuPayload) void invoke("update_menu", { payload: menuPayload }).catch(e => setError(String(e)));
   }, [menuPayload]);
+
+  // Item 38: Keyboard shortcuts (Cmd/Ctrl+, Settings; Cmd/Ctrl+H History; Cmd/Ctrl+Shift+P Privacy Mode)
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey)) return;
+      if (e.key === ",") {
+        e.preventDefault();
+        if (settings && pageView !== "settings") {
+          setSettingsOrigin({ tab: activeTab });
+          setDraft(settings.enabled);
+          setUnsavedLeavePrompt(false);
+          setPageView("settings");
+        }
+      } else if (e.key.toLowerCase() === "h" && !e.shiftKey) {
+        e.preventDefault();
+        if (settings?.confirmed && pageView !== "history") {
+          setHistoryOrigin(pageView === "settings" ? { view: "settings" } : { view: "dashboard", tab: activeTab });
+          setHistoryProvider(activeTab === "overview" ? null : activeTab);
+          setHistoryGranularity(null);
+          setPageView("history");
+        }
+      } else if (e.key.toLowerCase() === "p" && e.shiftKey) {
+        e.preventDefault();
+        setPrivacyMode((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [activeTab, pageView, settings]);
 
   useEffect(() => {
     if (!desktopAvailable) return;
@@ -2403,11 +2633,19 @@ function App() {
           setSettingsOrigin({ tab: activeTab });
           setDraft(settings.enabled);
         }
+        setUnsavedLeavePrompt(false);
         setPageView("settings");
-      } else if (action === "history" && confirmed && pageView !== "history") {
-        setHistoryOrigin(pageView === "settings" ? { view: "settings" } : { view: "dashboard", tab: activeTab });
-        setHistoryProvider(null);
-        setPageView("history");
+      } else if (action === "history" || action === "history-day" || action === "history-month") {
+        if (confirmed) {
+          setHistoryOrigin(pageView === "settings" ? { view: "settings" } : { view: "dashboard", tab: activeTab });
+          setHistoryProvider(null);
+          setHistoryGranularity(action === "history-month" ? "month" : action === "history-day" ? "day" : null);
+          setPageView("history");
+        }
+      } else if (action.startsWith("provider:") && confirmed) {
+        const pid = action.slice("provider:".length);
+        setActiveTab(pid);
+        setPageView("dashboard");
       }
     };
     window.addEventListener("agent-menu", onAction);
@@ -2476,7 +2714,7 @@ function App() {
         selectedWindowKeyByProvider[pillTargetAgent.id],
       );
       if (win) {
-        const desc = describeWindowValue(win, desktop.options.alerts);
+        const desc = describeWindowValue(win, desktop.options.alerts, quotaDisplayMode);
         const sub = desc.isDisabled
           ? "已停用"
           : win.reset != null
@@ -2515,6 +2753,7 @@ function App() {
     selectedWindowKeyByProvider,
     usageMap,
     now,
+    quotaDisplayMode,
   ]);
 
   const localFooterLatestSec = useMemo(() => {
@@ -2596,7 +2835,10 @@ function App() {
       ? chosen.some((a) => Boolean(quotaMap[a.id]?.busy))
       : Boolean(activeQuotaState?.busy);
 
-  const usageChosen = chosen.filter((a) => supportsLocalUsage(a.id));
+  const deepSeekTab = pageView === "dashboard" && activeAgent?.id === "deepseek";
+  const dsSources = usageMap.deepseek?.deepseek_sources ?? deepseekStatus?.usage_sources ?? [];
+  const dshActive = usageMap.deepseek?.status === "active" && !usageErrMap.deepseek;
+  const usageChosen = chosen.filter((a) => supportsLocalUsage(a.id) && (!deepSeekTab || a.id === "deepseek"));
   const hasErrorState = usageChosen.some((a) => usageStates[a.id] === "error");
   const hasPartialState = usageChosen.some(
     (a) => usageStates[a.id] === "partial",
@@ -2608,7 +2850,17 @@ function App() {
   const onlyDeepSeekEnabled =
     chosen.length > 0 && chosen.every((a) => a.id === "deepseek");
 
-  const footerLocalText = hasErrorState
+  const footerLocalText = deepSeekTab
+    ? hasErrorState ? "DeepSeek 用量读取失败"
+      : hasPartialState ? "部分 DSH 日志不可读 · 正在重试"
+      : dshActive
+        ? localFooterLatestSec != null
+          ? `DSH 自动同步 · 最近记录 ${formatDateTime(localFooterLatestSec)}`
+          : "DSH 自动同步 · 等待首次用量记录"
+        : localFooterLatestSec != null
+          ? `本地历史 · 最近记录 ${formatDateTime(localFooterLatestSec)}`
+          : "等待 DSH 日志或手动导入"
+    : hasErrorState
     ? "本地采集读取失败"
     : hasPartialState
       ? localFooterLatestSec != null
@@ -2664,9 +2916,17 @@ function App() {
           },
         )}`;
 
+  const hasUnsavedSelection = useMemo(() => {
+    if (!settings) return false;
+    const a = [...settings.enabled].sort().join(",");
+    const b = [...draft].sort().join(",");
+    return a !== b;
+  }, [settings, draft]);
+
   const handleBackNavigation = () => {
     setError("");
     if (pageView === "history") {
+      setHistoryGranularity(null);
       if (historyReturnTarget.view === "settings") {
         setPageView("settings");
       } else {
@@ -2677,6 +2937,11 @@ function App() {
     }
     if (pageView === "settings") {
       if (settings?.confirmed) {
+        if (hasUnsavedSelection) {
+          setUnsavedLeavePrompt(true);
+          return;
+        }
+        setUnsavedLeavePrompt(false);
         setActiveTab(settingsReturnTab);
         setPageView("dashboard");
       }
@@ -2689,7 +2954,7 @@ function App() {
 
   return (
     <div className="viewport-stage">
-      <div className="obsidian-card" data-view={pageView}>
+      <div className="obsidian-card" data-view={pageView} data-privacy={privacyMode ? "1" : "0"}>
         {/* Top Chrome / Titlebar (Draggable) */}
         <header className="card-topbar" onMouseDown={handleDragMouseDown}>
           <div className="topbar-left">
@@ -2750,6 +3015,23 @@ function App() {
           </div>
 
           <div className="topbar-right">
+            <button
+              type="button"
+              className={privacyMode ? "pill-nav-btn topbar-action-btn active" : "pill-nav-btn topbar-action-btn"}
+              onClick={() => setPrivacyMode((v) => !v)}
+              title="截图隐私模式（⌘⇧P）：隐藏账号、项目与本机路径"
+              aria-pressed={privacyMode}
+            >
+              <span>{privacyMode ? "隐私中" : "隐私"}</span>
+            </button>
+            <button
+              type="button"
+              className="pill-nav-btn topbar-action-btn"
+              onClick={() => setQuotaDisplayMode((m) => (m === "remaining" ? "used" : "remaining"))}
+              title="切换额度显示口径：剩余百分比 / 已用百分比"
+            >
+              <span>{quotaDisplayMode === "remaining" ? "显剩余" : "显已用"}</span>
+            </button>
             {pageView === "dashboard" && settings?.confirmed && (
               <button
                 type="button"
@@ -2760,6 +3042,7 @@ function App() {
                   setHistoryProvider(
                     activeTab === "overview" ? null : activeTab,
                   );
+                  setHistoryGranularity(null);
                   setPageView("history");
                   setError("");
                 }}
@@ -2842,7 +3125,7 @@ function App() {
         <div className="card-scroll">
           {error && (
             <div role="alert" className="obs-alert">
-              <span>{error}</span>
+              <span>{redactSensitiveText(error, privacyMode)}</span>
               {!settings ? (
                 <button
                   type="button"
@@ -2878,7 +3161,7 @@ function App() {
                     <strong>
                       {found.filter((a) => a.status !== "missing").length}
                     </strong>{" "}
-                    个本机工具。新安装或移除后可重新扫描。
+                    个本机工具。平台勾选需点击底部「保存选择」生效；下方桌面偏好与外观即时生效。
                   </p>
                 </div>
                 <button
@@ -2892,8 +3175,45 @@ function App() {
                 </button>
               </div>
 
+              {unsavedLeavePrompt && hasUnsavedSelection && (
+                <div className="unsaved-banner" role="alert">
+                  <span>平台勾选修改尚未保存，离开将丢失未保存选择。</span>
+                  <div className="bridge-btn-row">
+                    <button
+                      type="button"
+                      className="primary-pill-btn"
+                      onClick={async () => {
+                        setUnsavedLeavePrompt(false);
+                        await saveSelection();
+                      }}
+                    >
+                      保存并离开
+                    </button>
+                    <button
+                      type="button"
+                      className="mini-action-btn"
+                      onClick={() => {
+                        setUnsavedLeavePrompt(false);
+                        setDraft(settings.enabled);
+                        setActiveTab(settingsReturnTab);
+                        setPageView("dashboard");
+                      }}
+                    >
+                      放弃修改
+                    </button>
+                    <button
+                      type="button"
+                      className="mini-action-btn"
+                      onClick={() => setUnsavedLeavePrompt(false)}
+                    >
+                      留在此页
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <div className="settings-list">
-                {found.map((a) => {
+                {found.filter((a) => !isDiscoveryOnlyProvider(a.id)).map((a) => {
                   const checked = draft.includes(a.id);
                   const dbHistoryOnly = a.status === "history" && !checked;
                   return (
@@ -2958,6 +3278,27 @@ function App() {
                     </label>
                   );
                 })}
+                {found.some((a) => isDiscoveryOnlyProvider(a.id)) && (
+                  <details className="obs-details" open>
+                    <summary>
+                      仅支持安装发现的平台（{found.filter((a) => isDiscoveryOnlyProvider(a.id)).length}，暂不猜测未公开用量）
+                    </summary>
+                    <div className="settings-list" style={{ marginTop: 8 }}>
+                      {found.filter((a) => isDiscoveryOnlyProvider(a.id)).map((a) => (
+                        <div className="settings-row" key={a.id}>
+                          <ProviderBadge id={a.id} size="md" />
+                          <div className="settings-row-info">
+                            <div className="settings-row-title">
+                              <strong>{a.name}</strong>
+                              <span className="tag-pill">仅识别安装</span>
+                            </div>
+                            <small>{capability(a.id, deepseekStatus)}</small>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </details>
+                )}
                 {!found.some((a) => a.id === "deepseek") && (
                   <div className="settings-row" data-deepseek-connect-row="true">
                     <ProviderBadge id="deepseek" size="md" />
@@ -3065,11 +3406,12 @@ function App() {
 
                 <div className="ds-settings-block">
                   <div className="settings-row-title">
-                    <strong>导入 DeepSeek 用量记录</strong>
+                    <strong>DeepSeek 用量记录</strong>
                     <span className="tag-pill">JSON / JSONL / SSE</span>
                   </div>
                   <p className="sub-copy">
-                    仅导入包含响应 ID、时间戳与官方 <code>usage</code> 的可核验记录；重复导入或经 Codex/Claude 产生的相同响应会自动去重。
+                    启用 DeepSeek 后自动读取本机 DSH 桌面端和命令行会话，统计保存在本机，包含缓存读写。余额按当前 API Key 查询，日志覆盖本机各账号。<br />
+                    手动导入需包含响应 ID、时间戳与官方 <code>usage</code>；重复导入或经 Codex/Claude 产生的相同响应会自动去重。
                   </p>
                   <div className="ds-import-controls">
                     <select
@@ -3112,10 +3454,10 @@ function App() {
                     </button>
                   </div>
 
-                  {(deepseekStatus?.usage_sources.length ?? 0) > 0 && (
+                  {dsSources.length > 0 && (
                     <div className="ds-source-chips">
                       <span className="section-sub">已入库来源：</span>
-                      {deepseekStatus?.usage_sources.map((s) => (
+                      {dsSources.map((s) => (
                         <span className="tag-pill" key={s.source}>
                           {s.label} · {s.records} 次 ·{" "}
                           {s.tokens.toLocaleString()}
@@ -3141,7 +3483,7 @@ function App() {
                     <summary>如何获取可核验的 DeepSeek 用量文件？</summary>
                     <div className="bridge-box">
                       <p className="bridge-note">
-                        本机未检测到自动落盘官方 <code>usage</code> 的 DeepSeek 客户端日志。可将开放平台 API（Chat Completions / Responses / Anthropic 兼容接口）响应、代理抓包或第三方客户端导出的 JSON / JSONL / SSE 保存后在此导入。每条记录需包含 <code>model</code>（或 DeepSeek 提供方 / 官方接口地址如 <code>https://api.deepseek.com</code>）、<code>id</code>（或 <code>response_id</code>）、<code>created</code>（或 RFC3339 <code>timestamp</code>）与官方 <code>usage</code> 字段；非 DeepSeek 模型会自动跳过，缺少归属证据的第三方混合记录将标记为「无法核验」，损坏行会单独统计为「格式错误」，流式响应只把最终用量计入已核验统计。
+                        除自动同步 DSH 日志外，可将开放平台 API（Chat Completions / Responses / Anthropic 兼容接口）响应、代理抓包或第三方客户端导出的 JSON / JSONL / SSE 保存后在此导入。每条记录需包含 <code>model</code>（或 DeepSeek 提供方 / 官方接口地址如 <code>https://api.deepseek.com</code>）、<code>id</code>（或 <code>response_id</code>）、<code>created</code>（或 RFC3339 <code>timestamp</code>）与官方 <code>usage</code> 字段；非 DeepSeek 模型会自动跳过，缺少归属证据的第三方混合记录将标记为「无法核验」，损坏行会单独统计为「格式错误」，流式响应只把最终用量计入已核验统计。
                       </p>
                       <pre className="bridge-pre">
                         {`{"id":"chatcmpl-demo-1","model":"deepseek-chat","created":1765000000,"source":"open_platform_api","usage":{"prompt_tokens":1000,"prompt_cache_hit_tokens":800,"prompt_cache_miss_tokens":200,"completion_tokens":200,"total_tokens":1200}}`}
@@ -3193,6 +3535,23 @@ function App() {
                 </div>
               </div>
 
+              {/* Phase 6: Data Management, Account Isolation, Custom Dirs, Export/Backup & Diagnostics */}
+              <DataManageView
+                privacyMode={privacyMode}
+                onMutated={async () => {
+                  setDashboardDataVer((v) => v + 1);
+                  if (confirmed) await handleManualRefresh(true, "manual");
+                }}
+                onRestored={() => {
+                  desktop.resetBudgetAlertCache();
+                  setDashboardDataVer((v) => v + 1);
+                  setQuotaMap({});
+                  setUsageMap({});
+                  setStatsByKey({});
+                  void loadSettings(false);
+                }}
+              />
+
               {/* Antigravity CLI StatusLine Bridge Config */}
               {bridgeInfo && (
                 <details className="obs-details">
@@ -3228,19 +3587,30 @@ function App() {
                       </button>
                     </div>
                     <pre className="bridge-pre">
-                      {bridgeInfo.settings_snippet}
+                      {privacyMode
+                        ? "（截图隐私模式已隐藏配置片段中的本机路径）"
+                        : bridgeInfo.settings_snippet}
                     </pre>
                     <p className="bridge-note">
-                      目标路径：<code>{bridgeInfo.snapshot_path}</code>
+                      目标路径：
+                      <code>
+                        {privacyMode ? "[路径已隐藏]" : bridgeInfo.snapshot_path}
+                      </code>
                       <br />
-                      包装已有状态栏脚本：<code>{bridgeInfo.wrap_command}</code>
+                      包装已有状态栏脚本：
+                      <code>
+                        {privacyMode ? "[命令已隐藏]" : bridgeInfo.wrap_command}
+                      </code>
                     </p>
                   </div>
                 </details>
               )}
 
               <div className="settings-save-row">
-                <span className="sub-copy">已勾选 {draft.length} 个平台</span>
+                <span className="sub-copy">
+                  已勾选 {draft.length} 个平台
+                  {hasUnsavedSelection && <b className="unsaved-dot"> · 有未保存变更</b>}
+                </span>
                 <button
                   type="button"
                   className="primary-pill-btn"
@@ -3263,6 +3633,9 @@ function App() {
               <HistoryView
                 active={pageView === "history"}
                 initialProvider={historyProvider}
+                initialGranularity={historyGranularity}
+                privacyMode={privacyMode}
+                onBudgetMutated={() => void desktop.checkBudgetAlerts()}
               />
             </div>
           )}
@@ -3341,9 +3714,24 @@ function App() {
                           </span>
                           <h1>全部平台总览</h1>
                         </div>
-                        <span className="tag-pill">
-                          已启用 {orderedTabs.length} / 发现 {found.length}
-                        </span>
+                        <div className="overview-head-actions">
+                          <button
+                            type="button"
+                            className="mini-action-btn"
+                            onClick={() =>
+                              setReconcileTarget({
+                                provider: null,
+                                rangeStart: null,
+                                rangeEnd: null,
+                              })
+                            }
+                          >
+                            核对用量
+                          </button>
+                          <span className="tag-pill">
+                            已启用 {orderedTabs.length} / 发现 {found.length}
+                          </span>
+                        </div>
                       </div>
 
                       {activeStatsEntry?.error && (
@@ -3356,6 +3744,40 @@ function App() {
                           >
                             重试统计
                           </button>
+                        </div>
+                      )}
+
+                      {scanProg && (scanProg.active || scanProg.paused) && (
+                        <div className="unsaved-banner" role="status">
+                          <span>
+                            DSH 扫描{scanProg.paused ? "已暂停" : "进行中"}：已完成{" "}
+                            {scanProg.completed_files}/{scanProg.total_files} 个会话
+                            {scanProg.error_files > 0 ? ` · 异常 ${scanProg.error_files}` : ""}
+                          </span>
+                          <div className="bridge-btn-row">
+                            {scanProg.paused ? (
+                              <button
+                                type="button"
+                                className="primary-pill-btn btn-compact"
+                                onClick={async () => {
+                                  await invoke("resume_scan");
+                                  void pollUsageAll(true);
+                                }}
+                              >
+                                继续扫描
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                className="mini-action-btn"
+                                onClick={async () => {
+                                  await invoke("pause_scan");
+                                }}
+                              >
+                                暂停扫描
+                              </button>
+                            )}
+                          </div>
                         </div>
                       )}
 
@@ -3401,7 +3823,7 @@ function App() {
                                       )
                                     : null;
                                 const desc = win
-                                  ? describeWindowValue(win, desktop.options.alerts)
+                                  ? describeWindowValue(win, desktop.options.alerts, quotaDisplayMode)
                                   : null;
                                 const inCooldown = Boolean(
                                   qs && qs.retryAt > now * 1000,
@@ -3504,10 +3926,17 @@ function App() {
                                       </div>
                                     )}
                                     {!isDeepSeek && desc && desc.hasProgressBar && (
-                                      <div className="mini-progress-track">
+                                      <div
+                                        className="mini-progress-track"
+                                        role="progressbar"
+                                        aria-label={`${shortName(agent)} ${desc.progressLabel}`}
+                                        aria-valuemin={0}
+                                        aria-valuemax={100}
+                                        aria-valuenow={desc.displayPct ?? 0}
+                                      >
                                         <div
                                           className={`mini-progress-fill tone-${desc.tone}`}
-                                          style={{ width: `${desc.remPct}%` }}
+                                          style={{ width: `${desc.displayPct ?? 0}%` }}
                                         />
                                       </div>
                                     )}
@@ -3518,26 +3947,69 @@ function App() {
                           )}
 
                           <div className="token-kpi-row">
-                            <div className="token-kpi">
-                              <span className="section-label">今日 Token</span>
+                            <button
+                              type="button"
+                              className="token-kpi token-kpi-btn"
+                              onClick={() =>
+                                setReconcileTarget({
+                                  provider: null,
+                                  rangeStart: activeStats?.today_date ?? null,
+                                  rangeEnd: activeStats?.today_date ?? null,
+                                })
+                              }
+                            >
+                              <span className="section-label">
+                                今日 Token
+                                {activeStats?.today_date
+                                  ? ` · ${formatShortDateRange(activeStats.today_date, activeStats.today_date)}`
+                                  : ""}
+                              </span>
                               <strong title={overviewTodaySummary.detail}>
                                 {overviewTodaySummary.compact}
                               </strong>
-                            </div>
-                            <div className="token-kpi">
+                            </button>
+                            <button
+                              type="button"
+                              className="token-kpi token-kpi-btn"
+                              onClick={() =>
+                                setReconcileTarget({
+                                  provider: null,
+                                  rangeStart: activeStats?.day30_start ?? null,
+                                  rangeEnd: activeStats?.day30_end ?? null,
+                                })
+                              }
+                            >
                               <span className="section-label">
-                                30 天 Tokens
+                                近 30 天
+                                {activeStats?.day30_start && activeStats?.day30_end
+                                  ? ` · ${formatShortDateRange(activeStats.day30_start, activeStats.day30_end)}`
+                                  : ""}
                               </span>
                               <strong title={ov30Info.detail}>
                                 {ov30Info.compact}
                               </strong>
-                            </div>
-                            <div className="token-kpi">
-                              <span className="section-label">累计 Tokens</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="token-kpi token-kpi-btn"
+                              onClick={() =>
+                                setReconcileTarget({
+                                  provider: null,
+                                  rangeStart: null,
+                                  rangeEnd: null,
+                                })
+                              }
+                            >
+                              <span className="section-label">
+                                累计 Tokens
+                                {activeStats?.month_start && activeStats?.month_end
+                                  ? ` · 本月 ${formatCompactTokens(activeStats.tokens_month)}`
+                                  : ""}
+                              </span>
                               <strong title={ovTotalInfo.detail}>
                                 {ovTotalInfo.compact}
                               </strong>
-                            </div>
+                            </button>
                           </div>
                         </div>
 
@@ -3614,7 +4086,7 @@ function App() {
                     ? windowStableKey(activeWin)
                     : "";
                   const winDesc = activeWin
-                    ? describeWindowValue(activeWin, desktop.options.alerts)
+                    ? describeWindowValue(activeWin, desktop.options.alerts, quotaDisplayMode)
                     : null;
 
                   const isLocalSnapshot =
@@ -3624,11 +4096,12 @@ function App() {
                       (activeAgent.id === "antigravity" &&
                         q.source_kind !== "live_query"));
 
+                  const synced = isDeepSeek && dshActive && dsSources.some((s) => s.source === "dsh");
                   const dsHasVerifiedUsage =
                     (activeStats?.steps_total ?? 0) > 0 ||
                     (activeUsage?.today_complete_steps ?? 0) > 0 ||
                     activeUsage?.latest != null ||
-                    (deepseekStatus?.usage_sources.length ?? 0) > 0;
+                    dsSources.length > 0;
 
                   const todaySummary = activeUsage
                     ? describeActivity(
@@ -3636,6 +4109,7 @@ function App() {
                         activeUsage.today_complete_steps,
                         activeUsage.today_incomplete_steps,
                         activeUsage.today_legacy_steps,
+                        synced,
                       )
                     : describeActivity(
                         activeStats?.tokens_1d ?? null,
@@ -3657,6 +4131,7 @@ function App() {
                     activeStats?.steps_30d ?? 0,
                     prov30Inc,
                     prov30Leg,
+                    synced && !!activeStats,
                   );
                   const summaryTotal = describeActivity(
                     activeStats?.tokens_total ?? null,
@@ -3702,6 +4177,40 @@ function App() {
                       </div>
 
                       {/* Hero Grid: Left Quota/Balance + 3 Token KPIs, Right Account Card */}
+                      {scanProg && (scanProg.active || scanProg.paused) && (
+                        <div className="unsaved-banner" role="status">
+                          <span>
+                            DSH 扫描{scanProg.paused ? "已暂停" : "进行中"}：已完成{" "}
+                            {scanProg.completed_files}/{scanProg.total_files} 个会话
+                            {scanProg.error_files > 0 ? ` · 异常 ${scanProg.error_files}` : ""}
+                          </span>
+                          <div className="bridge-btn-row">
+                            {scanProg.paused ? (
+                              <button
+                                type="button"
+                                className="primary-pill-btn btn-compact"
+                                onClick={async () => {
+                                  await invoke("resume_scan");
+                                  void pollUsageAll(true);
+                                }}
+                              >
+                                继续扫描
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                className="mini-action-btn"
+                                onClick={async () => {
+                                  await invoke("pause_scan");
+                                }}
+                              >
+                                暂停扫描
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      )}
+
                       <div className="hero-grid">
                         <div className="hero-left">
                           {/* Quota / DeepSeek API Balance Header */}
@@ -3882,9 +4391,9 @@ function App() {
                                     </span>
                                   )}
                                 </div>
-                                {winDesc.usedPct != null && (
+                                {winDesc.secondaryText && (
                                   <span className="quota-used-text">
-                                    已用 {formatPercent(winDesc.usedPct)}%
+                                    {winDesc.secondaryText}
                                   </span>
                                 )}
                               </div>
@@ -3894,17 +4403,18 @@ function App() {
                                 <div
                                   className="neon-track"
                                   role="progressbar"
-                                  aria-label={`${windowTitle(activeWin)}剩余额度`}
+                                  aria-label={`${windowTitle(activeWin)}${winDesc.progressLabel}`}
                                   aria-valuemin={0}
                                   aria-valuemax={100}
-                                  aria-valuenow={winDesc.remPct ?? 0}
+                                  aria-valuenow={winDesc.displayPct ?? 0}
                                 >
                                   <div
                                     className={`neon-fill tone-${winDesc.tone}`}
-                                    style={{ width: `${winDesc.remPct ?? 0}%` }}
+                                    style={{ width: `${winDesc.displayPct ?? 0}%` }}
                                   />
-                                  {winDesc.remPct != null &&
-                                    winDesc.remPct < 99 && (
+                                  {winDesc.displayPct != null &&
+                                    winDesc.displayPct > 0 &&
+                                    winDesc.displayPct < 99 && (
                                       <span
                                         className="neon-end-dot"
                                         aria-hidden="true"
@@ -3919,6 +4429,25 @@ function App() {
                                   role="tablist"
                                   aria-label="额度池切换"
                                 >
+                                  <button
+                                    type="button"
+                                    role="tab"
+                                    aria-selected={selectedWindowKeyByProvider[activeAgent.id] === "tightest"}
+                                    className={
+                                      selectedWindowKeyByProvider[activeAgent.id] === "tightest"
+                                        ? "win-chip active"
+                                        : "win-chip"
+                                    }
+                                    title="自动显示当前最紧张的额度窗口"
+                                    onClick={() =>
+                                      setSelectedWindowKeyByProvider((prev) => ({
+                                        ...prev,
+                                        [activeAgent.id]: "tightest",
+                                      }))
+                                    }
+                                  >
+                                    最紧张
+                                  </button>
                                   {windows
                                     .map((w) => ({
                                       w,
@@ -3930,7 +4459,7 @@ function App() {
                                         windowPriorityScore(a.w),
                                     )
                                     .map(({ w, key }) => {
-                                      const d = describeWindowValue(w, desktop.options.alerts);
+                                      const d = describeWindowValue(w, desktop.options.alerts, quotaDisplayMode);
                                       const selected = key === activeWinKey;
                                       return (
                                         <button
@@ -4138,7 +4667,7 @@ function App() {
                               <div className="ds-usage-notice-text">
                                 <strong>尚无可核验的用量记录</strong>
                                 <span>
-                                  仅含 API 余额；可在设置中导入带响应 ID 与官方 usage 的记录。
+                                  {dshActive ? "DSH 暂无 DeepSeek 用量，可手动导入 API 响应。" : "自动读取本机 DSH 会话，也可手动导入 API 响应。"}
                                 </span>
                               </div>
                               <button
@@ -4158,13 +4687,16 @@ function App() {
 
                           {isDeepSeek &&
                             dsHasVerifiedUsage &&
-                            (deepseekStatus?.usage_sources.length ?? 0) > 0 && (
+                            dsSources.length > 0 && (
                               <div className="ds-source-chips">
                                 <span className="section-sub">来源：</span>
-                                {deepseekStatus?.usage_sources.map((s) => (
-                                  <span className="tag-pill" key={s.source}>
-                                    {s.label} · {s.records} 次 ·{" "}
-                                    {formatCompactTokens(s.tokens)}
+                                {dsSources.map((s) => (
+                                  <span
+                                    className="tag-pill"
+                                    key={s.source}
+                                    title={s.source === "dsh" ? "本机 DSH 会话汇总，含缓存读写，覆盖各账号" : s.label}
+                                  >
+                                    {s.label} · {s.records.toLocaleString()} 次 · {s.tokens.toLocaleString()} Token
                                   </span>
                                 ))}
                               </div>
@@ -4185,7 +4717,9 @@ function App() {
                                 : q?.plan
                                   ? formatPlanLabel(q.plan)
                                   : q?.account && q.account !== "未提供账号"
-                                    ? q.account
+                                    ? privacyMode
+                                      ? "账号已隐藏"
+                                      : q.account
                                     : q?.source === "官方 CLI"
                                       ? "官方 CLI"
                                       : activeAgent.id === "claude"
@@ -4205,8 +4739,12 @@ function App() {
                             ) : q?.plan &&
                               q?.account &&
                               q.account !== "未提供账号" ? (
-                              <div className="account-email" title={q.account}>
-                                {q.account}
+                              <div
+                                className="account-email"
+                                title={privacyMode ? "账号已隐藏" : q.account}
+                                aria-label={privacyMode ? "账号已隐藏" : q.account}
+                              >
+                                {privacyMode ? "账号已隐藏" : q.account}
                               </div>
                             ) : q?.account === "未提供账号" &&
                               q.source === "官方 CLI" ? (
@@ -4279,6 +4817,7 @@ function App() {
                       <TrendBand
                         stats={activeStats}
                         todaySummary={todaySummary}
+                        emptyIsZero={synced && !!activeStats}
                       />
 
                       {/* Bottom Band: Token Activity Heatmap */}
@@ -4359,6 +4898,14 @@ function App() {
           </div>
         </footer>
       </div>
+      <ReconcileModal
+        open={reconcileTarget != null}
+        provider={reconcileTarget?.provider ?? null}
+        includeDisabled={reconcileTarget?.provider != null}
+        rangeStart={reconcileTarget?.rangeStart ?? null}
+        rangeEnd={reconcileTarget?.rangeEnd ?? null}
+        onClose={() => setReconcileTarget(null)}
+      />
     </div>
   );
 }

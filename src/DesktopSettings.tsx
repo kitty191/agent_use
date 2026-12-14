@@ -1,6 +1,12 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type SetStateAction } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { defaultAlerts, evaluateAlerts, type AlertInput, type AlertState } from "./alerts";
+import {
+  defaultAlerts,
+  evaluateAlerts,
+  shouldDeliverBudgetAlert,
+  type AlertInput,
+  type AlertState,
+} from "./alerts";
 
 export const desktopAvailable = navigator.platform.startsWith("Mac") && "__TAURI_INTERNALS__" in window;
 
@@ -22,13 +28,66 @@ function readOptions(): Options {
   }
 }
 
+type BudgetEvaluationLite = {
+  rule: { id: string; name: string; scope_kind: string; scope_value: string; enabled: boolean };
+  period_label: string;
+  current_formatted: string;
+  target_formatted: string;
+  ratio_pct: number;
+  status: string;
+  alert_dedup_key: string;
+  alert_account_key?: string;
+  alert_already_delivered?: boolean;
+};
+
+function shortNotifyFailure(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? "");
+  const clean = raw.replace(/\s+/g, " ").trim();
+  if (!clean) return "桌面通知投递失败";
+  return clean.length > 160 ? `${clean.slice(0, 157)}…` : clean;
+}
+
 export function useDesktop() {
-  const [options, setOptions] = useState(readOptions);
+  const [options, setOptionsState] = useState(readOptions);
   const [notice, setNotice] = useState("");
   const current = useRef(options);
+  const deliveredBudgetKeysRef = useRef<Set<string>>(new Set());
+  const failedBudgetAtRef = useRef<Map<string, number>>(new Map());
+  const budgetCheckInFlightRef = useRef(false);
+  const budgetCheckPendingRef = useRef(false);
+
+  const setOptions = useCallback((updater: SetStateAction<Options>) => {
+    setOptionsState((prev) => {
+      const next = typeof updater === "function" ? updater(prev) : updater;
+      if (
+        prev.alerts.enabled !== next.alerts.enabled ||
+        prev.alerts.quiet !== next.alerts.quiet ||
+        prev.alerts.start !== next.alerts.start ||
+        prev.alerts.end !== next.alerts.end
+      ) {
+        failedBudgetAtRef.current.clear();
+      }
+      current.current = next;
+      if (desktopAvailable) {
+        try {
+          localStorage.setItem(storageKey, JSON.stringify(next));
+        } catch {
+          // ignore storage quota errors
+        }
+      }
+      return next;
+    });
+  }, []);
+
   useEffect(() => {
     current.current = options;
-    if (desktopAvailable) localStorage.setItem(storageKey, JSON.stringify(options));
+    if (desktopAvailable) {
+      try {
+        localStorage.setItem(storageKey, JSON.stringify(options));
+      } catch {
+        // ignore
+      }
+    }
   }, [options]);
 
   useEffect(() => {
@@ -38,26 +97,190 @@ export function useDesktop() {
         setNotice(String(e));
       });
     }
+  }, [setOptions]);
+
+  const resetBudgetAlertCache = useCallback(() => {
+    deliveredBudgetKeysRef.current.clear();
+    failedBudgetAtRef.current.clear();
+  }, []);
+
+  const checkBudgetAlerts = useCallback(async () => {
+    if (!("__TAURI_INTERNALS__" in window)) return;
+    if (budgetCheckInFlightRef.current) {
+      budgetCheckPendingRef.current = true;
+      return;
+    }
+    budgetCheckInFlightRef.current = true;
+    try {
+      do {
+        budgetCheckPendingRef.current = false;
+        const alertOpts = readOptions().alerts;
+        const gate = shouldDeliverBudgetAlert(alertOpts, new Date());
+        if (!gate.allowed) {
+          // Global notifications disabled OR inside quiet hours: NEVER invoke desktop_notification
+          // and NEVER mark delivered=true!
+          return;
+        }
+        // Fail closed on DB / backend query failure: NEVER assume unsent when evaluate_budgets errors!
+        let evals: BudgetEvaluationLite[] = [];
+        try {
+          evals = await invoke<BudgetEvaluationLite[]>("evaluate_budgets");
+        } catch {
+          return;
+        }
+
+        type Candidate = {
+          ev: BudgetEvaluationLite;
+          dedupKey: string;
+          provider: string;
+          accountKey: string;
+          memKey: string;
+        };
+        const candidates: Candidate[] = [];
+        const unresolvedKeys: [string, string][] = [];
+        for (const ev of evals || []) {
+          if (!ev.rule?.enabled || (ev.status !== "warning" && ev.status !== "exceeded")) {
+            continue;
+          }
+          const dedupKey = ev.alert_dedup_key || `budget:${ev.rule.id}:${ev.status}`;
+          const provider = ev.rule.scope_kind === "provider" && ev.rule.scope_value ? ev.rule.scope_value : "budget";
+          const accountKey = ev.alert_account_key || ev.rule.scope_value || "all";
+          const memKey = `${dedupKey}::${accountKey}`;
+          if (ev.alert_already_delivered === true) {
+            deliveredBudgetKeysRef.current.add(memKey);
+            continue;
+          }
+          if (deliveredBudgetKeysRef.current.has(memKey)) {
+            continue;
+          }
+          if (ev.alert_already_delivered == null) {
+            unresolvedKeys.push([dedupKey, accountKey]);
+          }
+          candidates.push({ ev, dedupKey, provider, accountKey, memKey });
+        }
+
+        if (candidates.length === 0) {
+          continue;
+        }
+
+        // If any evaluation omitted `alert_already_delivered`, batch-verify directly against full
+        // backend `notification_log` (independent of UI pagination). Fail closed on DB error!
+        if (unresolvedKeys.length > 0) {
+          try {
+            const deliveredPairs = await invoke<[string, string][]>("check_delivered_notifications", {
+              keys: unresolvedKeys,
+            });
+            for (const [dk, ak] of deliveredPairs || []) {
+              deliveredBudgetKeysRef.current.add(`${dk}::${ak || "all"}`);
+            }
+          } catch {
+            return;
+          }
+        }
+
+        for (const { ev, dedupKey, provider, accountKey, memKey } of candidates) {
+          if (deliveredBudgetKeysRef.current.has(memKey)) {
+            continue;
+          }
+          const lastFailedAt = failedBudgetAtRef.current.get(memKey);
+          if (lastFailedAt != null && Date.now() - lastFailedAt < 1800) {
+            continue;
+          }
+          // Re-check live alert gate right before sending in case user toggled off mid-flight.
+          if (!shouldDeliverBudgetAlert(readOptions().alerts, new Date()).allowed) {
+            return;
+          }
+          const title = ev.status === "exceeded" ? `预算已超出：${ev.rule.name}` : `预算接近上限：${ev.rule.name}`;
+          const body = `${ev.period_label} 当前 ${ev.current_formatted} / 目标 ${ev.target_formatted}（${ev.ratio_pct.toFixed(1)}%）`;
+
+          // Attempt real OS notification delivery FIRST; only record delivered=true after success!
+          let delivered = false;
+          let failureReason: string | null = null;
+          try {
+            await invoke("desktop_notification", { body: `${title}\n${body}` });
+            delivered = true;
+          } catch (err) {
+            delivered = false;
+            failureReason = shortNotifyFailure(err);
+            setNotice(failureReason);
+          }
+
+          try {
+            await invoke<boolean>("record_notification_log", {
+              dedupKey,
+              provider,
+              accountKey,
+              ruleKind: "budget_alert",
+              title,
+              body,
+              delivered,
+              suppressedReason: delivered ? null : failureReason,
+            });
+          } catch {
+            // ignore log write failure
+          }
+
+          if (delivered) {
+            // Consume in-memory dedup key ONLY when real delivery actually succeeded.
+            failedBudgetAtRef.current.delete(memKey);
+            deliveredBudgetKeysRef.current.add(memKey);
+          } else {
+            // Avoid spamming duplicate failure logs across rapid startup hydration ticks,
+            // while NEVER consuming the delivered=true dedup key!
+            failedBudgetAtRef.current.set(memKey, Date.now());
+          }
+        }
+      } while (budgetCheckPendingRef.current);
+    } finally {
+      budgetCheckInFlightRef.current = false;
+    }
   }, []);
 
   const checkAlerts = useCallback((id: string, input: AlertInput) => {
-    if (!desktopAvailable || !current.current.alerts.enabled) return;
+    const liveAlerts = readOptions().alerts;
+    if (!desktopAvailable || !liveAlerts.enabled) return;
     const key = "agent-use-alerts:" + id;
     try {
       const previous: AlertState = JSON.parse(localStorage.getItem(key) || "{}");
-      const { next, messages } = evaluateAlerts(current.current.alerts, previous, input, new Date());
+      const { next, messages } = evaluateAlerts(liveAlerts, previous, input, new Date());
       const saved = JSON.stringify(next);
       localStorage.setItem(key, saved);
       if (!messages.length) return;
-      void invoke("desktop_notification", { body: messages.join("\n") }).catch(error => {
-        if (localStorage.getItem(key) === saved) localStorage.setItem(key, JSON.stringify(previous));
-        setNotice(String(error));
-      });
+      const body = messages.join("\n");
+      const dedupKey = `${id}:${input.account}:${messages[0]}`;
+      void invoke("desktop_notification", { body })
+        .then(() => {
+          void invoke("record_notification_log", {
+            dedupKey,
+            provider: id,
+            accountKey: input.account,
+            ruleKind: "quota_alert",
+            title: `${input.provider} 额度提醒`,
+            body,
+            delivered: true,
+            suppressedReason: null,
+          }).catch(() => {});
+        })
+        .catch(error => {
+          if (localStorage.getItem(key) === saved) localStorage.setItem(key, JSON.stringify(previous));
+          const reason = shortNotifyFailure(error);
+          setNotice(reason);
+          void invoke("record_notification_log", {
+            dedupKey,
+            provider: id,
+            accountKey: input.account,
+            ruleKind: "quota_alert",
+            title: `${input.provider} 额度提醒`,
+            body,
+            delivered: false,
+            suppressedReason: reason,
+          }).catch(() => {});
+        });
     } catch (error) {
       setNotice(String(error));
     }
   }, []);
-  return { options, setOptions, notice, setNotice, checkAlerts };
+  return { options, setOptions, notice, setNotice, checkAlerts, checkBudgetAlerts, resetBudgetAlertCache };
 }
 
 export function menuOrder<T extends { id: string }>(agents: T[], order: string[]) {
@@ -116,9 +339,10 @@ export function DesktopSettings({ desktop, agents }: {
     save({ order: ids });
   }
 
-  function threshold(key: "warning" | "critical" | "cny" | "failures", label: string, max: number) {
+  function threshold(key: "warning" | "critical" | "cny" | "usd" | "resetLeadMinutes" | "failures", label: string, max: number) {
+    const isMoney = key === "cny" || key === "usd";
     return <label className="desktop-line">{label}
-      <input type="number" min={0} max={max} step={key === "cny" ? 0.01 : 1}
+      <input type="number" min={0} max={max} step={isMoney ? 0.01 : 1}
         key={key + alerts[key]} defaultValue={alerts[key]}
         onKeyDown={e => { if (e.key === "Enter") e.currentTarget.blur(); }}
         onBlur={e => {
@@ -127,9 +351,9 @@ export function DesktopSettings({ desktop, agents }: {
             e.currentTarget.value = String(alerts[key]);
             return;
           }
-          const value = key === "cny" ? Math.round(amount * 100) / 100 : Math.floor(amount);
+          const value = isMoney ? Math.round(amount * 100) / 100 : Math.floor(amount);
           e.currentTarget.value = String(value);
-          const patch = { [key]: value };
+          const patch: Partial<typeof alerts> = { [key]: value };
           if (key === "warning" && value && value < alerts.critical) patch.critical = value;
           if (key === "critical" && alerts.warning && value > alerts.warning) patch.warning = value;
           updateAlerts(patch);
@@ -179,6 +403,8 @@ export function DesktopSettings({ desktop, agents }: {
         <Switch label="额度耗尽" checked={alerts.exhausted} change={exhausted => updateAlerts({ exhausted })} />
         <Switch label="额度重置后恢复" checked={alerts.recovery} change={recovery => updateAlerts({ recovery })} />
         {threshold("cny", "DeepSeek 人民币余额低于（¥）", 999999)}
+        {threshold("usd", "DeepSeek 美元余额低于（$）", 999999)}
+        {threshold("resetLeadMinutes", "额度重置前提醒（分钟，0 关闭）", 1440)}
         {threshold("failures", "连续查询失败（次）", 100)}
         <Switch label="免打扰" checked={alerts.quiet} change={quiet => updateAlerts({ quiet })} />
         {alerts.quiet && <div className="desktop-line">

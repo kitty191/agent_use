@@ -69,6 +69,22 @@ static void line(NSView *parent, CGFloat y) {
     return button;
 }
 
+static NSInteger providerTagForId(NSString *pid) {
+    if (![pid isKindOfClass:NSString.class]) return -1;
+    if ([pid isEqualToString:@"codex"]) return 10;
+    if ([pid isEqualToString:@"antigravity"]) return 11;
+    if ([pid isEqualToString:@"claude"]) return 12;
+    if ([pid isEqualToString:@"deepseek"]) return 13;
+    if ([pid isEqualToString:@"gemini"]) return 14;
+    if ([pid isEqualToString:@"opencode"]) return 15;
+    if ([pid isEqualToString:@"cursor"]) return 16;
+    if ([pid isEqualToString:@"qwen"]) return 17;
+    if ([pid isEqualToString:@"kimi"]) return 18;
+    if ([pid isEqualToString:@"trae"]) return 19;
+    if ([pid isEqualToString:@"aider"]) return 20;
+    return -1;
+}
+
 - (void)render {
     MenuCanvas *body = [MenuCanvas new];
     NSColor *primary = NSColor.labelColor;
@@ -77,8 +93,15 @@ static void line(NSView *parent, CGFloat y) {
     for (NSDictionary *group in self.data[@"groups"]) {
         if (y > 0) line(body, y);
         y += 12;
-        label(body, group[@"name"], NSMakeRect(16, y, 145, 20), 14, YES, NO, primary);
-        label(body, group[@"note"], NSMakeRect(160, y + 1, 160, 18), 11, NO, YES, secondary);
+        NSInteger ptag = providerTagForId(group[@"id"]);
+        if (ptag >= 10) {
+            NSButton *hdr = [self button:[NSString stringWithFormat:@"%@ ›", group[@"name"] ?: @""] tag:ptag x:12 y:y - 4 width:150 in:body];
+            hdr.alignment = NSTextAlignmentLeft;
+            hdr.font = [NSFont systemFontOfSize:14 weight:NSFontWeightSemibold];
+        } else {
+            label(body, group[@"name"], NSMakeRect(16, y, 145, 20), 14, YES, NO, primary);
+        }
+        label(body, group[@"note"], NSMakeRect(162, y + 1, 158, 18), 11, NO, YES, secondary);
         y += 25;
         for (NSDictionary *row in group[@"rows"]) {
             label(body, row[@"name"], NSMakeRect(16, y, row[@"reset"] ? 135 : 146, 18), 12, NO, NO, primary);
@@ -128,10 +151,14 @@ static void line(NSView *parent, CGFloat y) {
     [root addSubview:scroll];
     y = height + 46;
     line(root, y);
-    label(root, @"今日 Token", NSMakeRect(16, y + 10, 140, 17), 11, NO, NO, secondary);
-    label(root, @"本月 Token", NSMakeRect(174, y + 10, 140, 17), 11, NO, NO, secondary);
-    label(root, self.data[@"today"] ?: @"—", NSMakeRect(16, y + 27, 145, 24), 18, YES, NO, primary);
-    label(root, self.data[@"month"] ?: @"—", NSMakeRect(174, y + 27, 145, 24), 18, YES, NO, primary);
+    label(root, @"今日 Token ›", NSMakeRect(16, y + 10, 140, 17), 11, NO, NO, secondary);
+    label(root, @"本月 Token ›", NSMakeRect(174, y + 10, 140, 17), 11, NO, NO, secondary);
+    NSButton *todayBtn = [self button:(self.data[@"today"] ?: @"—") tag:6 x:12 y:y + 25 width:148 in:root];
+    todayBtn.alignment = NSTextAlignmentLeft;
+    todayBtn.font = [NSFont systemFontOfSize:18 weight:NSFontWeightSemibold];
+    NSButton *monthBtn = [self button:(self.data[@"month"] ?: @"—") tag:7 x:170 y:y + 25 width:148 in:root];
+    monthBtn.alignment = NSTextAlignmentLeft;
+    monthBtn.font = [NSFont systemFontOfSize:18 weight:NSFontWeightSemibold];
     line(root, y + 59);
     [self button:@"打开主窗口" tag:0 x:8 y:y + 68 width:86 in:root];
     [self button:@"历史明细" tag:1 x:99 y:y + 68 width:73 in:root];
@@ -177,6 +204,21 @@ void au_install(MenuAction action) {
     menu.panel.contentViewController.view = [MenuCanvas new];
     [NSWorkspace.sharedWorkspace.notificationCenter addObserver:menu selector:@selector(wake:)
         name:NSWorkspaceDidWakeNotification object:nil];
+}
+
+void au_activate_pid(int pid) {
+    if (pid <= 0) return;
+    NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)pid];
+    if (app) {
+        if (@available(macOS 14.0, *)) {
+            [app activateWithOptions:0];
+        } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+#pragma clang diagnostic pop
+        }
+    }
 }
 
 void au_update(const char *payload) {

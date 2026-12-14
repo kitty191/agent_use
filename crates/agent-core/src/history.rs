@@ -83,12 +83,25 @@ pub struct HistorySummary {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct PeriodComparison {
+    pub label: String,
+    pub previous_start: String,
+    pub previous_end: String,
+    pub previous_tokens: Option<i64>,
+    pub current_tokens: Option<i64>,
+    pub delta_tokens: Option<i64>,
+    pub change_pct: Option<f64>,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct HistoryPage {
     pub granularity: Granularity,
     pub bucket_granularity: Granularity,
     pub is_current: bool,
     pub offset: u32,
     pub provider: Option<String>,
+    pub include_disabled: bool,
     pub range_start: String,
     pub range_end: String,
     pub earliest_date: Option<String>,
@@ -97,6 +110,7 @@ pub struct HistoryPage {
     pub available_providers: Vec<ProviderOption>,
     pub summary: HistorySummary,
     pub buckets: Vec<HistoryBucket>,
+    pub comparison: Option<PeriodComparison>,
     pub drill_key: Option<String>,
     pub drill: Option<Box<HistoryPage>>,
 }
@@ -192,12 +206,19 @@ pub fn provider_meta(id: &str) -> (String, String) {
         "claude" => ("Claude Code".into(), "次响应".into()),
         "antigravity" => ("Antigravity".into(), "个模型步骤".into()),
         "deepseek" => ("DeepSeek".into(), "次响应".into()),
+        "gemini" => ("Gemini CLI".into(), "次响应".into()),
+        "opencode" => ("OpenCode".into(), "次响应".into()),
+        "qwen" => ("Qwen Code".into(), "次响应".into()),
+        "kimi" => ("Kimi CLI".into(), "次响应".into()),
+        "cursor" => ("Cursor".into(), "条记录".into()),
+        "trae" => ("Trae".into(), "条记录".into()),
+        "aider" => ("Aider".into(), "条记录".into()),
         other => (other.to_string(), "条记录".into()),
     }
 }
 
 #[derive(Default)]
-struct CrossClientDedupSets {
+pub(crate) struct CrossClientDedupSets {
     /// Non-empty response IDs with a verified final DeepSeek record (`complete=1 AND legacy=0`).
     /// Only verified final DeepSeek records may supersede a verified Codex/Claude record.
     deepseek_verified: HashSet<String>,
@@ -207,9 +228,15 @@ struct CrossClientDedupSets {
     client_verified: HashSet<String>,
 }
 
-fn load_cross_client_dedup_sets(
+pub(crate) fn valid_usage_upper_bound<Tz: TimeZone>(today: NaiveDate, tz: &Tz) -> Result<i64> {
+    let tomorrow = today.succ_opt().context("次日日期溢出")?;
+    local_day_start_sec(tomorrow, tz)
+}
+
+pub(crate) fn load_cross_client_dedup_sets(
     db: &rusqlite::Connection,
     enabled_filter: Option<&HashSet<String>>,
+    max_valid_at: i64,
 ) -> Result<CrossClientDedupSets> {
     let include_deepseek = enabled_filter.is_none_or(|s| s.contains("deepseek"));
     let include_codex = enabled_filter.is_none_or(|s| s.contains("codex"));
@@ -223,9 +250,9 @@ fn load_cross_client_dedup_sets(
         let mut stmt = db.prepare(
             "SELECT response, complete, legacy
              FROM usage
-             WHERE provider='deepseek' AND response != ''",
+             WHERE provider='deepseek' AND response != '' AND conflict=0 AND at > 0 AND at < ?1",
         )?;
-        let rows = stmt.query_map([], |r| {
+        let rows = stmt.query_map([max_valid_at], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, i64>(1)?,
@@ -244,21 +271,21 @@ fn load_cross_client_dedup_sets(
     let client_sql = match (include_codex, include_claude) {
         (true, true) => {
             "SELECT DISTINCT response FROM usage
-             WHERE provider IN ('codex', 'claude') AND response != '' AND complete=1 AND legacy=0"
+             WHERE provider IN ('codex', 'claude') AND response != '' AND complete=1 AND legacy=0 AND conflict=0 AND at > 0 AND at < ?1"
         }
         (true, false) => {
             "SELECT DISTINCT response FROM usage
-             WHERE provider='codex' AND response != '' AND complete=1 AND legacy=0"
+             WHERE provider='codex' AND response != '' AND complete=1 AND legacy=0 AND conflict=0 AND at > 0 AND at < ?1"
         }
         (false, true) => {
             "SELECT DISTINCT response FROM usage
-             WHERE provider='claude' AND response != '' AND complete=1 AND legacy=0"
+             WHERE provider='claude' AND response != '' AND complete=1 AND legacy=0 AND conflict=0 AND at > 0 AND at < ?1"
         }
         (false, false) => unreachable!(),
     };
     {
         let mut stmt = db.prepare(client_sql)?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let rows = stmt.query_map([max_valid_at], |r| r.get::<_, String>(0))?;
         for row in rows {
             sets.client_verified.insert(row?);
         }
@@ -267,7 +294,7 @@ fn load_cross_client_dedup_sets(
     Ok(sets)
 }
 
-fn should_skip_cross_client_row(
+pub(crate) fn should_skip_cross_client_row(
     prov: &str,
     response: &str,
     complete: i64,
@@ -480,6 +507,29 @@ pub fn query_with_drill(
     range_end: Option<&str>,
     drill_key: Option<&str>,
 ) -> Result<HistoryPage> {
+    query_with_scope_and_drill(
+        store,
+        granularity,
+        offset,
+        provider,
+        true,
+        range_start,
+        range_end,
+        drill_key,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn query_with_scope_and_drill(
+    store: &Store,
+    granularity: Granularity,
+    offset: u32,
+    provider: Option<&str>,
+    include_disabled: bool,
+    range_start: Option<&str>,
+    range_end: Option<&str>,
+    drill_key: Option<&str>,
+) -> Result<HistoryPage> {
     let today = Local::now().date_naive();
     let rs = range_start
         .map(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").context("无效起始日期"))
@@ -487,11 +537,12 @@ pub fn query_with_drill(
     let re = range_end
         .map(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").context("无效结束日期"))
         .transpose()?;
-    query_with_tz_and_drill(
+    query_with_tz_scope_and_drill(
         store,
         granularity,
         offset,
         provider,
+        include_disabled,
         rs,
         re,
         today,
@@ -510,11 +561,12 @@ pub fn query_with_tz<Tz: TimeZone>(
     today: NaiveDate,
     tz: &Tz,
 ) -> Result<HistoryPage> {
-    query_with_tz_and_drill(
+    query_with_tz_scope_and_drill(
         store,
         granularity,
         offset,
         provider,
+        true,
         range_start,
         range_end,
         today,
@@ -535,11 +587,39 @@ pub fn query_with_tz_and_drill<Tz: TimeZone>(
     tz: &Tz,
     drill_key: Option<&str>,
 ) -> Result<HistoryPage> {
+    query_with_tz_scope_and_drill(
+        store,
+        granularity,
+        offset,
+        provider,
+        true,
+        range_start,
+        range_end,
+        today,
+        tz,
+        drill_key,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn query_with_tz_scope_and_drill<Tz: TimeZone>(
+    store: &Store,
+    granularity: Granularity,
+    offset: u32,
+    provider: Option<&str>,
+    include_disabled: bool,
+    range_start: Option<NaiveDate>,
+    range_end: Option<NaiveDate>,
+    today: NaiveDate,
+    tz: &Tz,
+    drill_key: Option<&str>,
+) -> Result<HistoryPage> {
     query_with_tz_and_drill_with_hook(
         store,
         granularity,
         offset,
         provider,
+        include_disabled,
         range_start,
         range_end,
         today,
@@ -555,6 +635,7 @@ fn query_with_tz_and_drill_with_hook<Tz: TimeZone>(
     granularity: Granularity,
     offset: u32,
     provider: Option<&str>,
+    include_disabled: bool,
     range_start: Option<NaiveDate>,
     range_end: Option<NaiveDate>,
     today: NaiveDate,
@@ -570,6 +651,7 @@ fn query_with_tz_and_drill_with_hook<Tz: TimeZone>(
         granularity,
         offset,
         provider,
+        include_disabled,
         range_start,
         range_end,
         today,
@@ -594,6 +676,7 @@ fn query_with_tz_and_drill_with_hook<Tz: TimeZone>(
                     child_gran,
                     0,
                     provider,
+                    include_disabled,
                     Some(bs),
                     Some(be),
                     today,
@@ -614,6 +697,7 @@ fn query_page_on_tx<Tz: TimeZone>(
     granularity: Granularity,
     offset: u32,
     provider: Option<&str>,
+    include_disabled: bool,
     range_start: Option<NaiveDate>,
     range_end: Option<NaiveDate>,
     today: NaiveDate,
@@ -645,15 +729,30 @@ fn query_page_on_tx<Tz: TimeZone>(
         }
     }
 
-    let filter = provider.filter(|p| !p.is_empty() && *p != "all");
+    let filter = provider.filter(|p| !p.is_empty() && *p != "all" && *p != "enabled");
+    let effective_include_disabled = filter.is_some() || include_disabled;
     let earliest_sec: Option<i64> = match filter {
         Some(p) => db
             .query_row("SELECT MIN(at) FROM usage WHERE provider=?1", [p], |r| {
                 r.get::<_, Option<i64>>(0)
             })?,
-        None => db.query_row("SELECT MIN(at) FROM usage", [], |r| {
+        None if effective_include_disabled => db.query_row("SELECT MIN(at) FROM usage", [], |r| {
             r.get::<_, Option<i64>>(0)
         })?,
+        None => {
+            let mut min_at: Option<i64> = None;
+            let mut stmt = db.prepare("SELECT provider, MIN(at) FROM usage GROUP BY provider")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?)))?;
+            for row in rows {
+                let (prov, at_opt) = row?;
+                if enabled_set.contains(&prov) {
+                    if let Some(at) = at_opt {
+                        min_at = Some(min_at.map_or(at, |m| m.min(at)));
+                    }
+                }
+            }
+            min_at
+        }
     };
     let earliest_date = earliest_sec
         .and_then(|sec| tz.timestamp_opt(sec, 0).single())
@@ -699,11 +798,16 @@ fn query_page_on_tx<Tz: TimeZone>(
             .add_row(tokens, complete, input, cache_read, output, legacy);
     };
 
+    let today_cap = valid_usage_upper_bound(today, tz)?;
+    let dedup_cap = match range_end {
+        Some(re) if re > today => window_end_sec,
+        _ => today_cap,
+    };
     if let Some(p) = filter {
         let mut stmt = db.prepare(
             "SELECT provider, at, tokens, complete, input_tokens, cache_read_tokens, output_tokens, legacy
              FROM usage
-             WHERE provider=?1 AND at>=?2 AND at<?3",
+             WHERE provider=?1 AND conflict=0 AND at>0 AND at>=?2 AND at<?3",
         )?;
         let rows = stmt.query_map(params![p, window_start_sec, window_end_sec], |r| {
             Ok((
@@ -722,14 +826,14 @@ fn query_page_on_tx<Tz: TimeZone>(
             process_row(prov, at, tokens, complete, inp, cr, out, legacy);
         }
     } else {
-        // Deduplicate shared DeepSeek API response IDs across Codex/Claude and DeepSeek
-        // so a single DeepSeek request made via Codex/Claude is never counted twice, and
-        // only verified final DeepSeek records can supersede complete Codex/Claude records.
-        let dedup = load_cross_client_dedup_sets(db, None)?;
+        // Apply enabled scope AND valid time bound BEFORE cross-client dedup so disabled or
+        // future anomalous records neither contribute tokens nor suppress valid enabled records.
+        let scope_filter = (!effective_include_disabled).then_some(&enabled_set);
+        let dedup = load_cross_client_dedup_sets(db, scope_filter, dedup_cap)?;
         let mut stmt = db.prepare(
             "SELECT provider, response, at, tokens, complete, input_tokens, cache_read_tokens, output_tokens, legacy
              FROM usage
-             WHERE at>=?1 AND at<?2",
+             WHERE conflict=0 AND at>0 AND at>=?1 AND at<?2",
         )?;
         let rows = stmt.query_map(params![window_start_sec, window_end_sec], |r| {
             Ok((
@@ -746,6 +850,11 @@ fn query_page_on_tx<Tz: TimeZone>(
         })?;
         for row in rows {
             let (prov, response, at, tokens, complete, inp, cr, out, legacy) = row?;
+            if let Some(allowed) = scope_filter {
+                if !allowed.contains(&prov) {
+                    continue;
+                }
+            }
             if should_skip_cross_client_row(&prov, &response, complete, legacy, &dedup) {
                 continue;
             }
@@ -798,12 +907,27 @@ fn query_page_on_tx<Tz: TimeZone>(
         _ => Granularity::Day,
     };
 
+    let comparison = compute_period_comparison_on_tx(
+        db,
+        granularity,
+        is_drilldown,
+        first_start,
+        last_end,
+        today,
+        summary.verified_tokens,
+        filter,
+        effective_include_disabled,
+        &enabled_set,
+        tz,
+    )?;
+
     Ok(HistoryPage {
         granularity,
         bucket_granularity,
         is_current: !is_drilldown && offset == 0,
         offset,
         provider: filter.map(String::from),
+        include_disabled: effective_include_disabled,
         range_start: first_start.format("%Y-%m-%d").to_string(),
         range_end: last_end.format("%Y-%m-%d").to_string(),
         earliest_date: earliest_date.map(|d| d.format("%Y-%m-%d").to_string()),
@@ -812,9 +936,171 @@ fn query_page_on_tx<Tz: TimeZone>(
         available_providers,
         summary,
         buckets,
+        comparison,
         drill_key: None,
         drill: None,
     })
+}
+
+fn days_in_month_safe(year: i32, month: u32) -> u32 {
+    let (ny, nm) = if month == 12 { (year + 1, 1) } else { (year, month + 1) };
+    let next_first = NaiveDate::from_ymd_opt(ny, nm, 1).unwrap();
+    let first = NaiveDate::from_ymd_opt(year, month, 1).unwrap();
+    (next_first - first).num_days() as u32
+}
+
+pub fn previous_comparable_range(
+    granularity: Granularity,
+    is_custom_range: bool,
+    start: NaiveDate,
+    end: NaiveDate,
+) -> Option<(String, NaiveDate, NaiveDate)> {
+    if is_custom_range {
+        let len = (end - start).num_days().max(0) + 1;
+        let prev_end = start.checked_sub_days(chrono::Days::new(1))?;
+        let prev_start = prev_end.checked_sub_days(chrono::Days::new((len - 1) as u64))?;
+        return Some(("较上一等长区间".into(), prev_start, prev_end));
+    }
+    match granularity {
+        Granularity::Day => {
+            let ps = start.checked_sub_days(chrono::Days::new(1))?;
+            Some(("较昨日".into(), ps, ps))
+        }
+        Granularity::Week => {
+            let ps = start.checked_sub_days(chrono::Days::new(7))?;
+            let pe = end.checked_sub_days(chrono::Days::new(7))?;
+            Some(("较上周同期".into(), ps, pe))
+        }
+        Granularity::Month => {
+            let (py, pm) = if start.month() == 1 {
+                (start.year() - 1, 12)
+            } else {
+                (start.year(), start.month() - 1)
+            };
+            let ps = NaiveDate::from_ymd_opt(py, pm, 1)?;
+            let max_d = days_in_month_safe(py, pm);
+            let target_day = end.day().min(max_d);
+            let pe = NaiveDate::from_ymd_opt(py, pm, target_day)?;
+            Some(("较上月同期".into(), ps, pe))
+        }
+        Granularity::Year => {
+            let py = start.year() - 1;
+            let ps = NaiveDate::from_ymd_opt(py, 1, 1)?;
+            let max_d = days_in_month_safe(py, end.month());
+            let pe = NaiveDate::from_ymd_opt(py, end.month(), end.day().min(max_d))?;
+            Some(("较去年同期".into(), ps, pe))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_period_comparison_on_tx<Tz: TimeZone>(
+    db: &rusqlite::Connection,
+    granularity: Granularity,
+    is_custom_range: bool,
+    start: NaiveDate,
+    end: NaiveDate,
+    today: NaiveDate,
+    current_tokens: Option<i64>,
+    filter: Option<&str>,
+    effective_include_disabled: bool,
+    enabled_set: &HashSet<String>,
+    tz: &Tz,
+) -> Result<Option<PeriodComparison>> {
+    let Some((mut label, prev_start, prev_end)) =
+        previous_comparable_range(granularity, is_custom_range, start, end)
+    else {
+        return Ok(None);
+    };
+    if !is_custom_range {
+        if granularity == Granularity::Day {
+            label = if end == today {
+                "较昨日全天".into()
+            } else {
+                "较前一日全天".into()
+            };
+        } else if end == today {
+            label = match granularity {
+                Granularity::Week => "较上周同日数全天".into(),
+                Granularity::Month => "较上月同日数全天".into(),
+                Granularity::Year => "较去年同日数全天".into(),
+                Granularity::Day => label,
+            };
+        }
+    }
+    let ps_sec = local_day_start_sec(prev_start, tz)?;
+    let pe_next = prev_end.succ_opt().context("对比期日期溢出")?;
+    let pe_sec = local_day_start_sec(pe_next, tz)?;
+
+    let mut prev_steps = 0i64;
+    let mut prev_sum = 0i64;
+    if let Some(prov_id) = filter {
+        let mut stmt = db.prepare(
+            "SELECT tokens FROM usage
+             WHERE provider=?1 AND complete=1 AND legacy=0 AND conflict=0 AND at>=?2 AND at<?3",
+        )?;
+        let rows = stmt.query_map(params![prov_id, ps_sec, pe_sec], |r| r.get::<_, i64>(0))?;
+        for r in rows {
+            prev_steps += 1;
+            prev_sum = prev_sum.saturating_add(r?);
+        }
+    } else {
+        let scope_filter = (!effective_include_disabled).then_some(enabled_set);
+        let today_cap = valid_usage_upper_bound(today, tz)?;
+        let dedup = load_cross_client_dedup_sets(db, scope_filter, today_cap)?;
+        let mut stmt = db.prepare(
+            "SELECT provider, response, tokens, complete, legacy
+             FROM usage WHERE complete=1 AND legacy=0 AND conflict=0 AND at>0 AND at>=?1 AND at<?2",
+        )?;
+        let rows = stmt.query_map(params![ps_sec, pe_sec], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        })?;
+        for row in rows {
+            let (prov, resp, tok, comp, leg) = row?;
+            if let Some(allowed) = scope_filter {
+                if !allowed.contains(&prov) {
+                    continue;
+                }
+            }
+            if should_skip_cross_client_row(&prov, &resp, comp, leg, &dedup) {
+                continue;
+            }
+            prev_steps += 1;
+            prev_sum = prev_sum.saturating_add(tok);
+        }
+    }
+
+    let previous_tokens = (prev_steps > 0).then_some(prev_sum);
+    let delta_tokens = match (current_tokens, previous_tokens) {
+        (Some(c), Some(p)) => Some(c.saturating_sub(p)),
+        _ => None,
+    };
+    let (change_pct, note) = match (current_tokens, previous_tokens) {
+        (Some(c), Some(p)) if p > 0 => {
+            let pct = (((c - p) as f64 / p as f64) * 1000.0).round() / 10.0;
+            (Some(pct), None)
+        }
+        (_, None) => (None, Some("对比期无已核验记录，不计算变化率".into())),
+        (_, Some(0)) => (None, Some("对比期为 0，不计算变化率".into())),
+        _ => (None, Some("本周期暂无已核验记录".into())),
+    };
+
+    Ok(Some(PeriodComparison {
+        label,
+        previous_start: prev_start.format("%Y-%m-%d").to_string(),
+        previous_end: prev_end.format("%Y-%m-%d").to_string(),
+        previous_tokens,
+        current_tokens,
+        delta_tokens,
+        change_pct,
+        note,
+    }))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -833,6 +1119,11 @@ pub struct DailyActivityPoint {
 #[derive(Debug, Clone, Serialize)]
 pub struct DashboardStats {
     pub provider: Option<String>,
+    pub today_date: String,
+    pub month_start: String,
+    pub month_end: String,
+    pub day30_start: String,
+    pub day30_end: String,
     pub tokens_1d: Option<i64>,
     pub steps_1d: i64,
     pub incomplete_steps_1d: i64,
@@ -844,6 +1135,8 @@ pub struct DashboardStats {
     pub steps_total: i64,
     pub incomplete_steps_total: i64,
     pub legacy_steps_total: i64,
+    pub future_steps: i64,
+    pub future_tokens: i64,
     pub daily_30d: Vec<DailyActivityPoint>,
     pub heatmap: Vec<DailyActivityPoint>,
     pub heatmap_prior_tokens: i64,
@@ -887,8 +1180,17 @@ pub fn dashboard_stats_with_tz<Tz: TimeZone>(
     let mut acc_30d = Accumulator::default();
     let mut acc_total = Accumulator::default();
     let mut heatmap_prior_tokens: i64 = 0;
+    let mut future_steps: i64 = 0;
+    let mut future_tokens: i64 = 0;
 
     let mut process = |at: i64, tokens: i64, complete: i64, legacy: i64| {
+        if at >= tomorrow_start_sec {
+            future_steps += 1;
+            if complete == 1 && legacy == 0 {
+                future_tokens = future_tokens.saturating_add(tokens);
+            }
+            return;
+        }
         acc_total.add_row(tokens, complete, None, None, None, legacy);
         if at >= today_start_sec && at < tomorrow_start_sec {
             acc_1d.add_row(tokens, complete, None, None, None, legacy);
@@ -912,7 +1214,7 @@ pub fn dashboard_stats_with_tz<Tz: TimeZone>(
 
     if let Some(p) = filter {
         let mut stmt = tx.prepare(
-            "SELECT at, tokens, complete, legacy FROM usage WHERE provider=?1",
+            "SELECT at, tokens, complete, legacy FROM usage WHERE provider=?1 AND conflict=0 AND at>0",
         )?;
         let rows = stmt.query_map([p], |r| {
             Ok((
@@ -938,11 +1240,11 @@ pub fn dashboard_stats_with_tz<Tz: TimeZone>(
             .map(|s| s.enabled.into_iter().collect())
             .unwrap_or_default();
         if !enabled_set.is_empty() {
-            // Only deduplicate Codex/Claude against DeepSeek for enabled platforms in Overview,
-            // and only allow verified final DeepSeek records to supersede complete Codex/Claude records.
-            let dedup = load_cross_client_dedup_sets(&tx, Some(&enabled_set))?;
+            // Isolate future/invalid timestamps BEFORE building cross-client dedup sets so an
+            // anomalous future DeepSeek row can NEVER erase a valid today Codex/Claude row!
+            let dedup = load_cross_client_dedup_sets(&tx, Some(&enabled_set), tomorrow_start_sec)?;
             let mut stmt = tx.prepare(
-                "SELECT provider, response, at, tokens, complete, legacy FROM usage",
+                "SELECT provider, response, at, tokens, complete, legacy FROM usage WHERE conflict=0 AND at>0",
             )?;
             let rows = stmt.query_map([], |r| {
                 Ok((
@@ -957,6 +1259,10 @@ pub fn dashboard_stats_with_tz<Tz: TimeZone>(
             for row in rows {
                 let (prov, response, at, tokens, complete, legacy) = row?;
                 if !enabled_set.contains(&prov) {
+                    continue;
+                }
+                if at >= tomorrow_start_sec {
+                    process(at, tokens, complete, legacy);
                     continue;
                 }
                 if should_skip_cross_client_row(&prov, &response, complete, legacy, &dedup) {
@@ -997,8 +1303,14 @@ pub fn dashboard_stats_with_tz<Tz: TimeZone>(
         }
     }
 
+    let today_str = today.format("%Y-%m-%d").to_string();
     Ok(DashboardStats {
         provider: filter.map(String::from),
+        today_date: today_str.clone(),
+        month_start: month_start.format("%Y-%m-%d").to_string(),
+        month_end: today_str.clone(),
+        day30_start: day30_start.format("%Y-%m-%d").to_string(),
+        day30_end: today_str,
         tokens_1d: acc_1d.verified_tokens(),
         steps_1d: acc_1d.verified_steps,
         incomplete_steps_1d: acc_1d.incomplete_steps,
@@ -1010,9 +1322,483 @@ pub fn dashboard_stats_with_tz<Tz: TimeZone>(
         steps_total: acc_total.verified_steps,
         incomplete_steps_total: acc_total.incomplete_steps,
         legacy_steps_total: acc_total.legacy_steps,
+        future_steps,
+        future_tokens,
         daily_30d,
         heatmap,
         heatmap_prior_tokens,
+    })
+}
+
+pub fn redact_response_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "—".into();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 4 {
+        return format!("***{}", chars.last().copied().unwrap_or('*'));
+    }
+    if chars.len() <= 10 {
+        let head: String = chars.iter().take(2).collect();
+        let tail: String = chars.iter().skip(chars.len() - 2).collect();
+        return format!("{head}…{tail}");
+    }
+    let head: String = chars.iter().take(4).collect();
+    let tail: String = chars.iter().skip(chars.len() - 4).collect();
+    format!("{head}…{tail}")
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ReconcileSourceRow {
+    pub provider: String,
+    pub provider_name: String,
+    pub source_label: String,
+    pub source_display: String,
+    pub unit: String,
+    pub raw_tokens: i64,
+    pub effective_tokens: i64,
+    pub verified_count: i64,
+    pub incomplete_count: i64,
+    pub legacy_count: i64,
+    pub conflict_count: i64,
+    pub dedup_suppressed_count: i64,
+    pub merged_duplicates: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ReconcileConflictRow {
+    pub provider: String,
+    pub redacted_response_id: String,
+    pub chosen_tokens: i64,
+    pub chosen_source: String,
+    pub conflicting_tokens: i64,
+    pub conflicting_source: String,
+    pub reason: String,
+    pub detected_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ReconcileEntryRow {
+    pub provider: String,
+    pub provider_name: String,
+    pub unit: String,
+    pub source_display: String,
+    pub redacted_response_id: String,
+    pub at: i64,
+    pub tokens: i64,
+    pub status: String,
+    pub input_tokens: Option<i64>,
+    pub cache_read_tokens: Option<i64>,
+    pub cache_write_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
+    pub reasoning_tokens: Option<i64>,
+    pub model: Option<String>,
+    pub attribution: Option<String>,
+    pub duplicate_copies: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UsageReconciliation {
+    pub scope_label: String,
+    pub provider: Option<String>,
+    pub include_disabled: bool,
+    pub range_start: Option<String>,
+    pub range_end: Option<String>,
+    pub exact_verified_tokens: i64,
+    pub verified_steps: i64,
+    pub model_steps: i64,
+    pub response_steps: i64,
+    pub incomplete_steps: i64,
+    pub legacy_steps: i64,
+    pub legacy_tokens: i64,
+    pub conflict_steps: i64,
+    pub cross_client_dedup_count: i64,
+    pub dsh_duplicate_merges: i64,
+    pub sources: Vec<ReconcileSourceRow>,
+    pub conflicts: Vec<ReconcileConflictRow>,
+    pub entries: Vec<ReconcileEntryRow>,
+}
+
+fn source_display_for(provider: &str, source_label: &str) -> String {
+    if provider == "deepseek" {
+        return crate::deepseek::source_display_name(source_label).to_string();
+    }
+    match provider {
+        "codex" => "Codex 本机日志".into(),
+        "claude" => "Claude Code 本机日志".into(),
+        "antigravity" => "Antigravity 对话日志".into(),
+        _ => {
+            if source_label.is_empty() {
+                "本机日志".into()
+            } else {
+                source_label.to_string()
+            }
+        }
+    }
+}
+
+pub fn reconcile_usage(
+    store: &Store,
+    provider: Option<&str>,
+    include_disabled: bool,
+    range_start: Option<&str>,
+    range_end: Option<&str>,
+    limit: Option<u32>,
+) -> Result<UsageReconciliation> {
+    let rs = range_start
+        .map(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").context("无效起始日期"))
+        .transpose()?;
+    let re = range_end
+        .map(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").context("无效结束日期"))
+        .transpose()?;
+    reconcile_usage_with_tz(store, provider, include_disabled, rs, re, &Local, limit)
+}
+
+pub fn reconcile_usage_with_tz<Tz: TimeZone>(
+    store: &Store,
+    provider: Option<&str>,
+    include_disabled: bool,
+    range_start: Option<NaiveDate>,
+    range_end: Option<NaiveDate>,
+    tz: &Tz,
+    limit: Option<u32>,
+) -> Result<UsageReconciliation> {
+    let mut db = store.connect()?;
+    db.pragma_update(None, "query_only", true)?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+
+    let enabled_set: HashSet<String> = tx
+        .query_row("SELECT data FROM settings WHERE id=1", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()?
+        .and_then(|raw| serde_json::from_str::<Settings>(&raw).ok())
+        .map(|s| s.enabled.into_iter().collect())
+        .unwrap_or_default();
+
+    let filter = provider.filter(|p| !p.is_empty() && *p != "all" && *p != "enabled");
+    let effective_include_disabled = filter.is_some() || include_disabled;
+    let scope_filter = if filter.is_none() && !effective_include_disabled {
+        Some(&enabled_set)
+    } else {
+        None
+    };
+
+    let today = chrono::Utc::now().with_timezone(tz).date_naive();
+    let today_cap = valid_usage_upper_bound(today, tz)?;
+    let start_sec = range_start
+        .map(|d| local_day_start_sec(d, tz))
+        .transpose()?;
+    let end_sec = range_end
+        .map(|d| {
+            let next = d.succ_opt().context("日期溢出")?;
+            local_day_start_sec(next, tz)
+        })
+        .transpose()?;
+    let effective_end_sec = end_sec.unwrap_or(today_cap);
+    let dedup_cap = match range_end {
+        Some(re) if re > today => effective_end_sec,
+        _ => today_cap,
+    };
+
+    // Preload DSH duplicate counts per canonical response key (`response` or `response#acct:scope`).
+    let mut dsh_dups_by_resp: BTreeMap<String, i64> = BTreeMap::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT response, account_scope, COUNT(*), COALESCE(SUM(duplicate_copies), 0)
+             FROM dsh_candidates
+             GROUP BY response, account_scope",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (resp, scope, cnt, inner_dups) = row?;
+            let key = if scope.is_empty() {
+                resp
+            } else {
+                format!("{resp}#acct:{scope}")
+            };
+            let merged = (cnt - 1).max(0).saturating_add(inner_dups.max(0));
+            if merged > 0 {
+                dsh_dups_by_resp.insert(key, merged);
+            }
+        }
+    }
+
+    let dedup = if filter.is_none() {
+        load_cross_client_dedup_sets(&tx, scope_filter, dedup_cap)?
+    } else {
+        CrossClientDedupSets::default()
+    };
+
+    #[derive(Default)]
+    struct SrcAcc {
+        raw_tokens: i64,
+        effective_tokens: i64,
+        verified_count: i64,
+        incomplete_count: i64,
+        legacy_count: i64,
+        conflict_count: i64,
+        dedup_suppressed_count: i64,
+        merged_duplicates: i64,
+    }
+    let mut by_source: BTreeMap<(String, String), SrcAcc> = BTreeMap::new();
+    let mut exact_verified_tokens: i64 = 0;
+    let mut verified_steps: i64 = 0;
+    let mut model_steps: i64 = 0;
+    let mut response_steps: i64 = 0;
+    let mut incomplete_steps: i64 = 0;
+    let mut legacy_steps: i64 = 0;
+    let mut legacy_tokens: i64 = 0;
+    let mut conflict_steps: i64 = 0;
+    let mut cross_client_dedup_count: i64 = 0;
+    let mut dsh_duplicate_merges: i64 = 0;
+    let mut entries: Vec<ReconcileEntryRow> = Vec::new();
+
+    {
+        let mut stmt = tx.prepare(
+            "SELECT provider, response, at, tokens, complete, legacy,
+                    input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, reasoning_tokens,
+                    COALESCE(source_label, ''), model, attribution, conflict
+             FROM usage
+             ORDER BY tokens DESC, at DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, Option<i64>>(6)?,
+                r.get::<_, Option<i64>>(7)?,
+                r.get::<_, Option<i64>>(8)?,
+                r.get::<_, Option<i64>>(9)?,
+                r.get::<_, Option<i64>>(10)?,
+                r.get::<_, String>(11)?,
+                r.get::<_, Option<String>>(12)?,
+                r.get::<_, Option<String>>(13)?,
+                r.get::<_, i64>(14)?,
+            ))
+        })?;
+        let max_entries = limit.unwrap_or(80).clamp(1, 300) as usize;
+        for row in rows {
+            let (
+                prov,
+                resp,
+                at,
+                tokens,
+                complete,
+                legacy,
+                input,
+                cache_read,
+                cache_write,
+                output,
+                reasoning,
+                src_label,
+                model,
+                attribution,
+                conflict,
+            ) = row?;
+            if let Some(p) = filter {
+                if prov != p {
+                    continue;
+                }
+            }
+            if let Some(allowed) = scope_filter {
+                if !allowed.contains(&prov) {
+                    continue;
+                }
+            }
+            if at <= 0 || at >= effective_end_sec {
+                continue;
+            }
+            if let Some(s) = start_sec {
+                if at < s {
+                    continue;
+                }
+            }
+
+            let norm_src = if prov == "deepseek" && src_label.is_empty() {
+                "open_platform_api".to_string()
+            } else {
+                src_label
+            };
+            let dup_copies = if prov == "deepseek" && norm_src == crate::dsh::SOURCE {
+                dsh_dups_by_resp.get(&resp).copied().unwrap_or(0)
+            } else {
+                0
+            };
+            let suppressed = filter.is_none()
+                && should_skip_cross_client_row(&prov, &resp, complete, legacy, &dedup);
+
+            let acc = by_source
+                .entry((prov.clone(), norm_src.clone()))
+                .or_default();
+            acc.merged_duplicates = acc.merged_duplicates.saturating_add(dup_copies);
+            dsh_duplicate_merges = dsh_duplicate_merges.saturating_add(dup_copies);
+
+            let status_str = if suppressed {
+                acc.dedup_suppressed_count += 1;
+                if complete == 1 && legacy == 0 {
+                    acc.raw_tokens = acc.raw_tokens.saturating_add(tokens);
+                }
+                cross_client_dedup_count += 1;
+                "dedup_suppressed"
+            } else if legacy == 1 {
+                acc.legacy_count += 1;
+                legacy_steps += 1;
+                legacy_tokens = legacy_tokens.saturating_add(tokens);
+                "legacy"
+            } else if conflict == 1 {
+                acc.conflict_count += 1;
+                conflict_steps += 1;
+                "conflict"
+            } else if complete == 1 {
+                acc.raw_tokens = acc.raw_tokens.saturating_add(tokens);
+                acc.effective_tokens = acc.effective_tokens.saturating_add(tokens);
+                acc.verified_count += 1;
+                exact_verified_tokens = exact_verified_tokens.saturating_add(tokens);
+                verified_steps += 1;
+                if prov == "antigravity" {
+                    model_steps += 1;
+                } else {
+                    response_steps += 1;
+                }
+                "verified"
+            } else {
+                acc.incomplete_count += 1;
+                incomplete_steps += 1;
+                "incomplete"
+            };
+
+            if entries.len() < max_entries {
+                let (pname, unit) = provider_meta(&prov);
+                entries.push(ReconcileEntryRow {
+                    source_display: source_display_for(&prov, &norm_src),
+                    provider: prov,
+                    provider_name: pname,
+                    unit,
+                    redacted_response_id: redact_response_id(&resp),
+                    at,
+                    tokens,
+                    status: status_str.to_string(),
+                    input_tokens: input,
+                    cache_read_tokens: cache_read,
+                    cache_write_tokens: cache_write,
+                    output_tokens: output,
+                    reasoning_tokens: reasoning,
+                    model,
+                    attribution,
+                    duplicate_copies: dup_copies,
+                });
+            }
+        }
+    }
+
+    let mut conflicts = Vec::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT provider, response, chosen_tokens, chosen_source,
+                    conflicting_tokens, conflicting_source, reason, detected_at
+             FROM usage_conflicts
+             ORDER BY detected_at DESC
+             LIMIT 100",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, i64>(7)?,
+            ))
+        })?;
+        for row in rows {
+            let (prov, resp, ct, cs, xt, xs, reason, detected_at) = row?;
+            if let Some(p) = filter {
+                if prov != p {
+                    continue;
+                }
+            }
+            if let Some(allowed) = scope_filter {
+                if !allowed.contains(&prov) {
+                    continue;
+                }
+            }
+            conflicts.push(ReconcileConflictRow {
+                provider: prov,
+                redacted_response_id: redact_response_id(&resp),
+                chosen_tokens: ct,
+                chosen_source: cs,
+                conflicting_tokens: xt,
+                conflicting_source: xs,
+                reason,
+                detected_at,
+            });
+        }
+    }
+
+    let sources = by_source
+        .into_iter()
+        .map(|((prov, src), acc)| {
+            let (pname, unit) = provider_meta(&prov);
+            ReconcileSourceRow {
+                source_display: source_display_for(&prov, &src),
+                provider: prov,
+                provider_name: pname,
+                source_label: src,
+                unit,
+                raw_tokens: acc.raw_tokens,
+                effective_tokens: acc.effective_tokens,
+                verified_count: acc.verified_count,
+                incomplete_count: acc.incomplete_count,
+                legacy_count: acc.legacy_count,
+                conflict_count: acc.conflict_count,
+                dedup_suppressed_count: acc.dedup_suppressed_count,
+                merged_duplicates: acc.merged_duplicates,
+            }
+        })
+        .collect();
+
+    let scope_label = if let Some(p) = filter {
+        provider_meta(p).0
+    } else if effective_include_disabled {
+        "全部有历史平台（含已停用）".into()
+    } else {
+        "已启用平台".into()
+    };
+
+    Ok(UsageReconciliation {
+        scope_label,
+        provider: filter.map(String::from),
+        include_disabled: effective_include_disabled,
+        range_start: range_start.map(|d| d.format("%Y-%m-%d").to_string()),
+        range_end: range_end.map(|d| d.format("%Y-%m-%d").to_string()),
+        exact_verified_tokens,
+        verified_steps,
+        model_steps,
+        response_steps,
+        incomplete_steps,
+        legacy_steps,
+        legacy_tokens,
+        conflict_steps,
+        cross_client_dedup_count,
+        dsh_duplicate_merges,
+        sources,
+        conflicts,
+        entries,
     })
 }
 
@@ -1053,6 +1839,7 @@ mod tests {
             Granularity::Year,
             0,
             None,
+            true,
             None,
             None,
             today,
@@ -1221,6 +2008,111 @@ mod tests {
         assert_eq!(overview_none.tokens_total, None);
         assert_eq!(overview_none.steps_total, 0);
         assert_eq!(overview_none.heatmap_prior_tokens, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn phase5_period_comparison_handles_leap_year_month_end_cross_year_and_zero_baseline() -> Result<()> {
+        let dir = tempdir()?;
+        let store = Store::open(&dir.path().join("cmp.sqlite"))?;
+        store.settings(false, || {
+            vec![Agent {
+                id: "codex".into(),
+                name: "OpenAI Codex".into(),
+                status: "installed".into(),
+                binary: None,
+            }]
+        })?;
+        store.select(vec!["codex".into()])?;
+        let tz = FixedOffset::east_opt(8 * 3600).unwrap();
+
+        // 1) Leap-year month-end: 2024-03-31 compares against 2024-02-01..2024-02-29
+        let (_, ps1, pe1) = previous_comparable_range(
+            Granularity::Month,
+            false,
+            NaiveDate::from_ymd_opt(2024, 3, 1).unwrap(),
+            NaiveDate::from_ymd_opt(2024, 3, 31).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ps1, NaiveDate::from_ymd_opt(2024, 2, 1).unwrap());
+        assert_eq!(pe1, NaiveDate::from_ymd_opt(2024, 2, 29).unwrap());
+
+        // Non-leap-year month-end: 2026-03-31 compares against 2026-02-01..2026-02-28
+        let (_, ps2, pe2) = previous_comparable_range(
+            Granularity::Month,
+            false,
+            NaiveDate::from_ymd_opt(2026, 3, 1).unwrap(),
+            NaiveDate::from_ymd_opt(2026, 3, 31).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ps2, NaiveDate::from_ymd_opt(2026, 2, 1).unwrap());
+        assert_eq!(pe2, NaiveDate::from_ymd_opt(2026, 2, 28).unwrap());
+
+        // Cross-year month: 2026-01-15 compares against 2025-12-01..2025-12-15
+        let (_, ps3, pe3) = previous_comparable_range(
+            Granularity::Month,
+            false,
+            NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
+            NaiveDate::from_ymd_opt(2026, 1, 15).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ps3, NaiveDate::from_ymd_opt(2025, 12, 1).unwrap());
+        assert_eq!(pe3, NaiveDate::from_ymd_opt(2025, 12, 15).unwrap());
+
+        // Leap day year comparison: 2024-02-29 compares against 2023-01-01..2023-02-28
+        let (_, ps4, pe4) = previous_comparable_range(
+            Granularity::Year,
+            false,
+            NaiveDate::from_ymd_opt(2024, 1, 1).unwrap(),
+            NaiveDate::from_ymd_opt(2024, 2, 29).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ps4, NaiveDate::from_ymd_opt(2023, 1, 1).unwrap());
+        assert_eq!(pe4, NaiveDate::from_ymd_opt(2023, 2, 28).unwrap());
+
+        // DB verification: zero baseline -> change_pct MUST be None (no fake %); positive baseline -> exact delta & %
+        let conn = store.connect()?;
+        let t_prev = tz.with_ymd_and_hms(2026, 1, 10, 12, 0, 0).single().unwrap().timestamp();
+        let t_curr = tz.with_ymd_and_hms(2026, 1, 11, 12, 0, 0).single().unwrap().timestamp();
+        conn.execute(
+            "INSERT INTO usage(provider,session,response,at,tokens,complete,legacy) VALUES('codex','s','r0',?1,0,1,0)",
+            params![t_prev],
+        )?;
+        conn.execute(
+            "INSERT INTO usage(provider,session,response,at,tokens,complete,legacy) VALUES('codex','s','r1',?1,150,1,0)",
+            params![t_curr],
+        )?;
+        let p_zero = query_with_tz(
+            &store,
+            Granularity::Day,
+            0,
+            None,
+            None,
+            None,
+            NaiveDate::from_ymd_opt(2026, 1, 11).unwrap(),
+            &tz,
+        )?;
+        let cmp0 = p_zero.comparison.expect("comparison present");
+        assert_eq!(cmp0.previous_tokens, Some(0));
+        assert_eq!(cmp0.delta_tokens, Some(150));
+        assert_eq!(cmp0.change_pct, None, "baseline 0 must NEVER produce fake percentage");
+
+        // Update previous day to 100 -> +50.0%
+        conn.execute("UPDATE usage SET tokens=100 WHERE response='r0'", [])?;
+        let p_pos = query_with_tz(
+            &store,
+            Granularity::Day,
+            0,
+            None,
+            None,
+            None,
+            NaiveDate::from_ymd_opt(2026, 1, 11).unwrap(),
+            &tz,
+        )?;
+        let cmp1 = p_pos.comparison.expect("comparison present");
+        assert_eq!(cmp1.previous_tokens, Some(100));
+        assert_eq!(cmp1.delta_tokens, Some(50));
+        assert_eq!(cmp1.change_pct, Some(50.0));
         Ok(())
     }
 }

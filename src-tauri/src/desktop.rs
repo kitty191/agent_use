@@ -6,9 +6,16 @@ static HANDLE: OnceLock<AppHandle> = OnceLock::new();
 
 extern "C" {
     fn au_install(action: extern "C" fn(i32));
+    fn au_activate_pid(pid: i32);
     fn au_update(payload: *const c_char);
     fn au_login_item(mode: i32) -> i32;
     fn au_notification(body: *const c_char) -> i32;
+}
+
+pub fn activate_pid(pid: u32) {
+    if let Ok(p) = i32::try_from(pid) {
+        unsafe { au_activate_pid(p) };
+    }
 }
 
 pub fn install(app: &AppHandle) {
@@ -35,9 +42,22 @@ extern "C" fn menu_action(tag: i32) {
         3 => "refresh",
         4 => return app.exit(0),
         5 => "wake",
+        6 => "history-day",
+        7 => "history-month",
+        10 => "provider:codex",
+        11 => "provider:antigravity",
+        12 => "provider:claude",
+        13 => "provider:deepseek",
+        14 => "provider:gemini",
+        15 => "provider:opencode",
+        16 => "provider:cursor",
+        17 => "provider:qwen",
+        18 => "provider:kimi",
+        19 => "provider:trae",
+        20 => "provider:aider",
         _ => return,
     };
-    if tag < 3 {
+    if tag < 3 || tag >= 6 {
         show_main(app);
     }
     if let Some(window) = app.get_webview_window("main") {

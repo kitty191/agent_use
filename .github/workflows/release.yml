@@ -1,0 +1,93 @@
+name: Agent Use Cross-Platform CI & Release
+
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish draft GitHub Release (only when explicitly enabled)"
+        type: boolean
+        default: false
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: read
+
+jobs:
+  test-core-and-frontend:
+    name: Test Core & Frontend (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install Linux Tauri system deps
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+      - name: Install npm dependencies
+        run: npm ci
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
+      - name: Run frontend unit tests and build
+        run: |
+          node --experimental-strip-types --test scripts/test_alerts.mjs scripts/test_format.mjs
+          npm run build
+
+  package-and-smoke:
+    name: Package Installer (${{ matrix.name }})
+    needs: test-core-and-frontend
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+          - name: windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - name: linux-x64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install Linux Tauri system deps
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+      - run: npm ci
+      - name: Build Tauri Bundle
+        run: npm run tauri build
+      - name: Build macOS drag-to-Applications DMG
+        if: runner.os == 'macOS'
+        run: bash scripts/build_macos_dmg.sh
+      - name: Generate SHA-256 Checksums
+        shell: bash
+        run: |
+          mkdir -p release-artifacts
+          find target/release/bundle -maxdepth 2 \( -name "*.dmg" -o -name "*.msi" -o -name "*.exe" -o -name "*.AppImage" -o -name "*.deb" -o -name "*.rpm" \) -exec cp {} release-artifacts/ \; || true
+          cd release-artifacts
+          if ls -A . >/dev/null 2>&1; then
+            (shasum -a 256 * 2>/dev/null || sha256sum *) > "SHA256SUMS-${{ matrix.name }}.txt"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agent-use-${{ matrix.name }}
+          path: release-artifacts/
+          retention-days: 30

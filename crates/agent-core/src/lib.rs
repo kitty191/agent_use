@@ -1,6 +1,12 @@
+pub mod analytics;
+pub mod data_mgmt;
 pub mod deepseek;
 pub mod discovery;
+pub mod dsh;
+pub mod economics;
 pub mod history;
+pub mod instance;
 pub mod quota;
 pub mod store;
+pub mod updater;
 pub mod usage;

@@ -59,7 +59,8 @@ AGENT_USE_DATA_DIR="$TMP_DIR" "target/release/bundle/macos/Agent Use.app/Content
 ### 用量统计与 DeepSeek
 
 - **DeepSeek 余额**：在「平台与设置」中点击「连接 DeepSeek API」，输入 API Key 并「保存密钥」，勾选 DeepSeek 后「保存选择」。macOS 优先读取系统钥匙串，其次读取应用进程的 `DEEPSEEK_API_KEY`。仅安装桌面端无法查询 API 余额。总览按币种显示剩余金额，详情列出充值余额与赠金余额，总额已包含两者。查询失败时请留意缓存标记与上次成功时间。
-- **DeepSeek Token**：在设置中选择「导入 DeepSeek 用量记录」，支持 JSON、JSONL 和 SSE。每条记录需有 DeepSeek 归属信息（模型、提供方或官方接口地址）、响应 ID（`id` 或 `response_id`）、时间（`created` 或 RFC3339 `timestamp`）及官方 `usage`。流式响应仅计最终用量。余额与 Token 独立统计。
+- **DeepSeek 本机用量** 启用 DeepSeek 后自动同步 DeepSeek Harness（DSH）会话。Agent Use 内置 Rust 解析器，参照 [dsh_usage](https://github.com/kitty191/dsh_usage) 的计算方法直接读取多帧 Zstandard 日志，无需安装插件、运行 DSH 或安装 Node.js。同一会话选版本号最高的日志，只统计可归属 DeepSeek 的助手消息。优先使用 `totalTokens`，缺失时合计输入、输出、缓存读取和写入，推理已包含在输出内。默认读取 `$DSH_HOME/sessions`、macOS 的 `~/Library/Application Support/dsh-desktop/harness/sessions` 和 `~/.dsh/sessions`。日志只读，数据库保存用量、时间与去重标识，不保存对话正文。统计覆盖本机各账号，按系统本地日历分组，切换余额密钥不改变历史。未写入日志的请求不会补算，源文件移除后已同步历史保留，不能用于账单核对。
+- **DeepSeek 手动导入** 在设置中选择「DeepSeek 用量记录」，支持 JSON、JSONL 和 SSE。每条记录需有 DeepSeek 归属信息（模型、提供方或官方接口地址）、响应 ID（`id` 或 `response_id`）、时间（`created` 或 RFC3339 `timestamp`）及官方 `usage`。流式响应仅计最终用量。余额与 Token 独立统计。
 - **旧版数据校正**  升级到 v0.2.1 后，含负数的 Codex 和 Claude Code 旧记录不再计入已核验总数。若旧版曾导入 DeepSeek 的流式中间结果或重复事件，请重新导入含最终用量和原始响应 ID 的源文件。应用会按响应 ID 核对最终用量，并移除与原始事件匹配的旧版重复记录。
 - **总览**：只汇总已启用的平台。同一响应经 Codex 或 Claude Code 记录后又从 DeepSeek 导入，合计只计一次。统计读取失败时显示「—」，可点击「重试统计」。今日按本地日期计算，近 30 天包含今天和此前 29 天，跨日自动更新。
 - **历史用量统计**：点击「历史明细」直接查询 SQLite，每页聚焦单个自然周期并随粒度翻页：按日查看单天、按周看该自然周（周一起算）与逐日明细、按月看该自然月与逐日明细、按年看该自然年与逐月明细；支持按平台筛选、单独标注该平台最早记录，本周/本月/今年均统计至本地今天，过去周期按完整自然周期汇总；同时支持已停用平台历史回看与实时只读刷新，区分「无已记录用量」「明确为 0」「用量不完整」「旧版记录值」。
